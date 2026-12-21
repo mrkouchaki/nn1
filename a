@@ -1,0 +1,132 @@
+
+
+I recommend moving from anomaly detection to transaction-level root cause analysis (RCA).
+
+Step 1 — Verify the actual impact
+
+For each of the original 690 calls, determine:
+
+* Did the first positioning request fail?
+* Was there a retry?
+* Did any subsequent request return valid coordinates?
+* Was a valid location available before the call ended?
+* Is there evidence that the PSAP received it?
+
+Step 2 — Investigate error 3002
+
+Compare successful and failed transactions across:
+
+* GMLC nodes
+* Diameter destination hosts and peers
+* MME/AMF nodes, where applicable
+* Cell IDs and USIDs
+* Request-to-response latency
+
+Identify whether failures are concentrated on a particular network element.
+
+Step 3 — Investigate the 35-second pattern
+
+Check whether this pattern existed before December 14 and whether it appeared simultaneously on both affected nodes.
+
+
+
+Yes, I would treat this as a credible network incident candidate. The fact that 372 out of 374 responses occurred within 35–35.3 seconds is particularly suspicious. However, we need to establish the actual impact.
+
+Your 30-second filter is a good starting point, but I would go considerably further.
+
+1. Perform a duration sensitivity analysis
+
+Instead of selecting another arbitrary threshold, investigate how the failure rate changes with call duration.
+
+Call duration	Missing Phase 2 rate	3002 rate	Recovery rate
+0–15 sec	Calculate	Calculate	Calculate
+15–30 sec	Calculate	Calculate	Calculate
+30–35 sec	Calculate	Calculate	Calculate
+35–45 sec	Calculate	Calculate	Calculate
+45–60 sec	Calculate	Calculate	Calculate
+60–120 sec	Calculate	Calculate	Calculate
+120–300 sec	Calculate	Calculate	Calculate
+>300 sec	Calculate	Calculate	Calculate
+
+Use all eligible calls from the original MGMLC table as the denominator.
+
+More importantly, calculate the available positioning time:
+
+Call end timestamp − First positioning request timestamp
+
+A 60-second call might have only 20 seconds available for positioning if the request started late.
+
+2. Find a natural control group
+
+This is where I would get more innovative.
+
+For every abnormal call, find normal calls with:
+
+* Same setup_ecgi_dec
+* Same usid
+* Same GMLC
+* Similar call duration
+* Within ±15 minutes
+
+Then compare their positioning transactions.
+
+Observed pattern	Potential explanation
+Same cell, different GMLC, only one fails	GMLC-specific path issue
+Different cells, same Diameter peer fails	Shared downstream issue
+Same cell, multiple GMLCs fail	Access network or shared positioning issue
+Same conditions, intermittent failures	Capacity, availability or signaling issue
+Both normal and abnormal calls have 3002	Investigate retries and recovery mechanisms
+
+3. Investigate the exact onset
+
+December 14 at 14:25 UTC is a valuable clue.
+
+Build a 5-minute time-series analysis showing:
+
+* Total eligible calls
+* Missing Phase 2 percentage
+* 3002 percentage
+* 4225 percentage
+* Positioning latency P50, P95 and P99
+* Successful retry percentage
+
+Compare affected GMLCs against unaffected GMLCs before and after the onset.
+
+A sudden increase isolated to specific nodes would strengthen the network-change hypothesis.
+
+4. Investigate whether 35 seconds is hiding multiple retries
+
+The 35 seconds might represent a sequence such as:
+
+flowchart TD
+    A[Positioning request] --> B[Initial attempt]
+    B --> C[Retry or alternate peer]
+    C --> D[Additional waiting period]
+    D --> E[3002 returned at 35 seconds]
+
+This is a hypothesis. Error 3002 means Diameter was unable to deliver the message, and does not itself establish a timeout. 
+
+Look for intermediate transaction timestamps to reconstruct what actually happened.
+
+5. My strongest recommendation — Find undeniable cases
+
+Create a high-confidence investigation subset using:
+
+divide calls to 5-15, 15-30, 30-60, 60-12 , and >120 seconds:
+then lable, for example label this as strongest evident:
+* Call duration >120 seconds
+* At least 90 seconds available after the positioning request
+* First response 3002
+* No subsequent successful Phase 2 positioning
+* No valid alternative precise location recorded
+* LSR-included and Phase 2 eligible
+* Exclude simulations and Wi-Fi calls where inappropriate
+* Complete transaction history
+
+If these cases exist, short call duration becomes a much weaker explanation.
+
+That will give you much stronger evidence to present to the network engineering team, while keeping actual PSAP impact separate until verified
+.
+then next group.
+we need next a very excellent html report and visualization
+
