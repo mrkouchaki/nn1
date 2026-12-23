@@ -1,0 +1,508 @@
+"""Standalone discovery. Python 3.10+. pip install oracledb python-dotenv openpyxl
+python discover_ecgi.py --connection db
+python discover_ecgi.py --catalog-only
+python discover_ecgi.py --hq "HQ.xlsx"
+Optional .env additions ONLY after verifying the source and its historical meaning:
+APPROVAL_SOURCE=OWNER.VIEW USID_COL DECISION_COL DECISION_DATE_COL
+JOB_SOURCE=OWNER.VIEW USID_COL JOB_COL
+APPROVED_VALUES=Y,YES,APPROVED
+Each mapping is one space-separated line, using simple Oracle identifiers.
+Decision history must give a dated decision per site (including reversals).
+Use a site-job mapping relevant to this review. No DDL or writes to Oracle.
+"""
+import csv
+import argparse
+import os
+import re
+from collections import defaultdict, Counter
+from datetime import date, datetime
+from html import escape
+from pathlib import Path
+from statistics import mean
+
+ROOT = Path(__file__).resolve().parent
+START, END = date(2026,10,24), date(2026,11,23)
+
+def clean(x):
+    if x is None:
+        return ''
+    if isinstance(x,float) and x.is_integer():
+        return str(int(x))
+    return str(x).strip()
+
+def day(x):
+    if isinstance(x, datetime):
+        return x.date()
+    if isinstance(x, date):
+        return x
+    if isinstance(x,(int,float)):
+        from openpyxl.utils.datetime import from_excel
+        return day(from_excel(x))
+    for fmt in ('%Y-%m-%d','%m/%d/%Y','%Y-%m-%d %H:%M:%S','%m/%d/%y','%d-%b-%Y'):
+        try:
+            return datetime.strptime(clean(x),fmt).date()
+        except ValueError:
+            pass
+    return None
+
+def read_rows(rows):
+    header=next(rows,())
+    names=[re.sub('[^a-z0-9]','',clean(x).lower()) for x in header]
+    if 'usid' in names:
+        pos=names.index('usid')
+    elif len(names)>8 and '5240' in names[4] and 'test' in names[8]:
+        pos=0
+    else:
+        raise ValueError('Expected USID header or HQ Source Data format')
+    sites={uid(r[pos]) for r in rows if len(r)>pos and clean(r[pos])}
+    if not sites:
+        raise ValueError('No HQ sites in input')
+    return sites
+
+def workbook(path):
+    if path.suffix.lower()=='.csv':
+        with path.open(encoding='utf-8-sig',newline='') as f:
+            return read_rows(csv.reader(f))
+    from openpyxl import load_workbook
+    book=load_workbook(path,read_only=True,data_only=True)
+    try:
+        return read_rows(book['Source Data'].iter_rows(values_only=True,max_col=37))
+    finally:
+        book.close()
+
+def connect(env,thin,profile):
+    import oracledb
+    from dotenv import load_dotenv
+    load_dotenv(env,override=False)
+    suffix='_NPR' if profile=='npr' else ''
+    keys=['DB_'+name+suffix for name in ('USER','PASSWORD','DSN')]
+    missing=[k for k in keys if not os.getenv(k)]
+    if missing:
+        raise ValueError('Missing settings in '+str(env)+': '+', '.join(missing))
+    if not thin:
+        lib=os.getenv('ORACLE_CLIENT_LIB_DIR')
+        oracledb.init_oracle_client(**({'lib_dir':lib} if lib else {}))
+    user,pwd,dsn=(os.environ[k] for k in keys)
+    return oracledb.connect(user=user,password=pwd,dsn=dsn)
+
+TASKS = """
+SELECT t.iwm_job_number, t.task_milestone_code, t.task_milestone_status, t.actual_end
+FROM e911.iwm_task_details t
+WHERE TRIM(t.iwm_job_number) IN ({jobs}) AND t.task_milestone_code IN ('5240T','5640T')
+"""
+
+def binds(values,prefix,params):
+    keys=[]
+    for i,value in enumerate(values):
+        key=prefix+str(i)
+        params[key]=value
+        keys.append(':'+key)
+    return ','.join(keys)
+
+STYLE="""
+*{box-sizing:border-box}body{background:#f4f7f9;color:#163247;font:15px/1.5 system-ui;margin:0}
+main{max-width:1180px;margin:auto;padding:24px}header,section,article{background:white;border:1px solid #dce5eb;border-radius:12px;padding:20px;margin-bottom:16px}
+header{background:#113549;color:white}h1,h2,p{margin:0 0 10px}h1{font-size:28px}h2{font-size:19px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
+b{color:#086b67;font-size:28px;display:block}small{font-size:13px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:10px;text-align:left;border-bottom:1px solid #dae4ea;vertical-align:top}
+th{background:#e9f1f4;font-size:13px}summary{cursor:pointer;color:#006563;font-weight:600}
+.scroll{overflow:auto}input,select{padding:9px;border:1px solid #acc1ce;border-radius:6px;font:inherit;max-width:100%;margin-bottom:10px}
+mark{background:#ffefcd;padding:3px 6px;border-radius:4px}.good{color:#067263;font-weight:650}
+#sites td{white-space:nowrap}#sites details[open]{width:280px;white-space:normal;overflow-wrap:anywhere}#sites td:last-child{white-space:normal;min-width:210px}
+@media(max-width:650px){main{padding:9px}section{padding:12px}h1{font-size:23px}}
+@media print{input,select{display:none}.scroll{overflow:visible}body{font-size:10px}td,th{padding:4px}}
+"""
+def h(x):
+    return escape(clean(x) or 'â')
+
+# All sites. No workbook values enter these queries.
+CALL_SQL="""
+WITH event_days AS (
+ SELECT c.usid, c.schedule_id, TRUNC(c.call_begin_time) call_day,
+        TRIM(c.setup_ecgi_dec) cell_key,c.test_call, COUNT(*) source_rows
+ FROM e911.e911_psapsim_call_details_lte c
+ WHERE c.call_date >= :lo AND c.call_date < :hi
+ GROUP BY c.usid, c.schedule_id, TRUNC(c.call_begin_time), TRIM(c.setup_ecgi_dec), c.test_call
+)
+SELECT e.usid,e.schedule_id,e.call_day,e.test_call,e.source_rows,e.cell_key,
+ CASE WHEN EXISTS (SELECT 1 FROM e911.e911_psaptest_inputs i
+                   WHERE i.input_id=e.schedule_id) THEN 1 ELSE 0 END
+FROM event_days e
+"""
+RTS="""
+SELECT TRIM(usid), TRIM(iwm_primary_job) FROM adapt.rts_allagi_tracking_quad1_2
+WHERE TRIM(usid) IN ({keys})
+UNION ALL
+SELECT TRIM(usid), TRIM(primary_job) FROM adapt.rts_allagi_tracking_quad3
+WHERE TRIM(usid) IN ({keys})
+"""
+CATALOG="""
+WITH fields AS (
+ SELECT owner,table_name,column_name,data_type,
+ CASE WHEN REGEXP_LIKE(column_name,'PRE_?LAUNCH|APPROV|APPRV|DECISION') THEN 1 ELSE 0 END approval_hint,
+ CASE WHEN REGEXP_LIKE(column_name,'USID|SITE_ID|FA_LOCATION') THEN 1 ELSE 0 END site_hint,
+ CASE WHEN REGEXP_LIKE(column_name,'IWM.*JOB|JOB_NUMBER|PRIMARY_JOB') THEN 1 ELSE 0 END job_hint
+ FROM all_tab_columns
+ WHERE owner IN ({owners})
+), ranked AS (
+ SELECT f.*,MAX(approval_hint) OVER(PARTITION BY owner,table_name) a,
+ MAX(site_hint) OVER(PARTITION BY owner,table_name) s,
+ MAX(job_hint) OVER(PARTITION BY owner,table_name) j FROM fields f
+)
+SELECT owner,table_name,column_name,data_type FROM ranked
+WHERE (a=1 OR (s=1 AND j=1) OR table_name IN ('E911_PSAPTEST_INPUTS','IWM_TASK_DETAILS'))
+AND (approval_hint+site_hint+job_hint>0 OR REGEXP_LIKE(column_name,'ACTV|EVENT_ID|INPUT_ID|SCHEDULE_ID|LAUNCH|STATUS|DATE|_DT$'))
+ORDER BY a DESC,s DESC,owner,table_name,column_name
+"""
+
+def catalog(cur,owners):
+    p={}
+    cur.execute(CATALOG.format(owners=binds(owners,'o',p)),p)
+    tables=defaultdict(list)
+    for owner,table,col,kind in cur:
+        tables[owner+'.'+table].append(col+' ('+kind+')')
+    return tables
+
+def source(name,n):
+    parts=os.getenv(name,'').upper().split()
+    if not parts:
+        return None
+    ident=r'[A-Z][A-Z0-9_$#]*'
+    if len(parts)!=n+1 or not re.fullmatch(ident+r'\.'+ident,parts[0]) or not all(re.fullmatch(ident,k) for k in parts[1:]):
+        raise ValueError('Check '+name+' format in script header')
+    return 'SELECT '+','.join(parts[1:])+' FROM '+parts[0]+' WHERE TRIM('+parts[1]+') IN ({keys})'
+
+def batched(cur,sql,keys,field='keys'):
+    keys=sorted(keys)
+    for start in range(0,len(keys),500):
+        p={}
+        cur.execute(sql.format(**{field:binds(keys[start:start+500],'k',p)}),p)
+        yield from cur
+
+def uid(x):
+    v=clean(x)
+    return str(int(v)) if v.isdigit() else v
+
+HISTORY_SQL="""
+WITH cells AS (
+ SELECT DISTINCT TRUNC(c.call_begin_time) dt, TRIM(c.setup_ecgi_dec) cell_key
+ FROM e911.e911_psapsim_call_details_lte c
+ WHERE c.call_date>=:lo AND c.call_date<:hi AND c.schedule_id IS NOT NULL
+)
+SELECT DISTINCT c.dt,c.cell_key,TRIM(m.iwm_job_number),TRIM(m.primary_job),
+       TO_CHAR(m.t5240t_actual,'YYYY-MM-DD')
+FROM cells c JOIN e911.iwm_ecgi_mapping_daily_h m
+ ON m.ecgi=c.cell_key AND m.load_date>=c.dt AND m.load_date<c.dt+1
+WHERE m.load_date>=:lo AND m.load_date<:hi
+"""
+DAYS_SQL="""
+SELECT TRUNC(load_date),COUNT(*) FROM e911.iwm_ecgi_mapping_daily_h
+WHERE load_date>=:lo AND load_date<:hi GROUP BY TRUNC(load_date)
+"""
+
+def ecgi_run(cur):
+    p=dict(lo=datetime.combine(START,datetime.min.time()),hi=datetime.combine(END,datetime.min.time()))
+    cur.execute(DAYS_SQL,p)
+    days={day(d) for d,n in cur if n}
+    mappings=defaultdict(set)
+    if days:
+        cur.execute(HISTORY_SQL,p)
+        for d,cell,j,primary,actual in cur:
+            mappings[day(d),clean(cell)].add((clean(j),clean(primary),clean(actual)))
+    print(len(days),'history days and',len(mappings),'matched cell-days',flush=True)
+    return days,mappings
+
+def augment(base,events,days,mappings,tasks,history):
+    hits,reasons,old,flags,bad=base
+    groups={}
+    def group(name):
+        groups[name]=defaultdict(set)
+        return groups[name]
+    mapped=group('ECGI Â· same-day mapping')
+    ambiguous=group('ECGI Â· multiple direct jobs')
+    direct=group('ECGI Â· one direct job with earlier 5240T')
+    flagged=group('ECGI Â· direct 5240T + TEST_CALL = 1')
+    both=group('ECGI Â· direct job with both tasks earlier')
+    primary=group('ECGI Â· one primary job with earlier 5240T')
+    broader=group('ECGI Â· any direct job with earlier 5240T')
+    approved=group('ECGI Â· direct 5240T + earlier approval') if history is not None else None
+    yes={v.strip().upper() for v in os.getenv('APPROVED_VALUES','Y,YES,APPROVED').split(',') if v.strip()}
+    suspect=set()
+    def completed(j,code):
+        rows=tasks.get((j,code),set())
+        if len(rows)==1:
+            status,t=next(iter(rows))
+            if status=='COMPLETED' and t and t.isoformat() not in ('1950-01-01','2050-01-01'):
+                return t
+        return None
+    for u,e,d,cell,flag in events:
+        start=f'{d} Â· event {e} Â· setup {cell}'
+        if d not in days:
+            reasons[u].add('History absent on at least one call day')
+            continue
+        links=mappings.get((d,cell),set())
+        if not links:
+            reasons[u].add('Missing setup ECGI or no exact same-day match')
+            continue
+        mapped[u].add(start)
+        js={j for j,p,a in links if j}
+        ps={p for j,p,a in links if p}
+        suspect.update((d,cell,j,a) for j,p,a in links if a in ('1950-01-01','2050-01-01'))
+        if len(js)>1:
+            ambiguous[u].add(start+' Â· '+', '.join(sorted(js)))
+            reasons[u].add('Multiple direct jobs for one cell-day')
+        if js!=ps:
+            reasons[u].add('Direct and primary job sets differ')
+        if not js:
+            reasons[u].add('No direct job')
+        if len(ps)==1:
+            p=next(iter(ps))
+            t=completed(p,'5240T')
+            if t and t<d:
+                primary[u].add(f'{start} Â· primary {p} Â· 5240T {t}')
+        for j in js:
+            a=completed(j,'5240T')
+            if not a or a>=d:
+                reasons[u].add('Direct 5240T unavailable, conflicting or not earlier')
+                continue
+            text=f'{start} Â· {j} Â· 5240T {a} Â· flag {flag or "blank"}'
+            broader[u].add(text)
+            if len(js)!=1:
+                continue
+            direct[u].add(text)
+            if flag=='1':
+                flagged[u].add(text)
+            b=completed(j,'5640T')
+            if b and b<d:
+                both[u].add(text+f' Â· 5640T {b}')
+            if history is not None:
+                rows=history.get(u,set())
+                latest=max((t for t,v in rows if t and t<=d),default=None)
+                values={v for t,v in rows if t==latest}
+                if latest and latest<d and len(values)==1 and values<=yes and all(t for t,v in rows):
+                    approved[u].add(text+f' Â· approval {latest}')
+    stats=(len(days),len({r[2] for r in events}),len({r[2] for r in events}&days),
+           len({r[0] for r in events}),len(mapped),len(suspect))
+    main=list(groups)[-1] if history is not None else list(groups)[2]
+    return {**groups,**hits},reasons,main,flags,bad,stats
+
+def load(cur):
+    calls=defaultdict(set)
+    bad=Counter()
+    cur.execute(CALL_SQL,dict(lo=datetime.combine(START,datetime.min.time()),hi=datetime.combine(END,datetime.min.time())))
+    events=set()
+    for u,e,d,flag,n,cell,booked in cur:
+        if not uid(u):
+            bad['No USID']+=n
+            continue
+        calls[uid(u)].add((clean(e),day(d),clean(flag).upper(),bool(booked)))
+        if clean(e) and d and START<=day(d)<END:
+            events.add((uid(u),clean(e),day(d),clean(cell),clean(flag)))
+        if not d:
+            bad['No call time']+=n
+        elif not START<=day(d)<END:
+            bad['Start day outside CALL_DATE window']+=n
+    print(len(calls),'sites before job or approval filters',flush=True)
+    rts=defaultdict(set)
+    for u,j in batched(cur,RTS,calls):
+        if clean(j):
+            rts[uid(u)].add(clean(j))
+    jobs=defaultdict(set)
+    mapping=source('JOB_SOURCE',2)
+    if mapping:
+        for u,j in batched(cur,mapping,calls):
+            if clean(j):
+                jobs[uid(u)].add(clean(j))
+    else:
+        jobs=rts
+    tasks=defaultdict(set)
+    keys={j for group in (rts,jobs) for links in group.values() for j in links}
+    days,mappings=ecgi_run(cur)
+    keys.update(k for links in mappings.values() for j,p,a in links for k in (j,p) if k)
+    for j,c,st,d in batched(cur,TASKS,keys,'jobs'):
+        tasks[clean(j),clean(c)].add((clean(st).upper(),day(d)))
+    ap=source('APPROVAL_SOURCE',3)
+    history=defaultdict(set) if ap else None
+    if ap:
+        for u,decision,d in batched(cur,ap,calls):
+            if clean(d) and not day(d):
+                raise ValueError('Decision dates must be Oracle dates or recognizable dates')
+            history[uid(u)].add((day(d),clean(decision).upper()))
+    return augment(discover(calls,rts,jobs,tasks,history,bad),events,days,mappings,tasks,history)
+
+def discover(calls,rts,jobs,tasks,history,bad):
+    approved=set(os.getenv('APPROVED_VALUES','Y,YES,APPROVED').upper().replace(' ','').split(',')) - {''}
+    names=['All sites with records','Dated call with event ID','Original RTS + earlier 5240T',
+           'Earlier 5240T on a mapped job','Earlier 5240T + booking','Earlier 5240T + TEST_CALL = 1',
+           'Earlier 5240T + 5640T on same job']
+    if history is not None:
+        names+=['Earlier approval','Earlier approval + 5240T','Approval + 5240T + booking',
+                'Approval + 5240T + 5640T on same job']
+    hits={k:defaultdict(set) for k in names}
+    reasons=defaultdict(set)
+    flags=Counter()
+    for u,rows in calls.items():
+        hits[names[0]][u].add('Site in CALL_DATE window')
+        def completions(j,c):
+            return {d for status,d in tasks.get((j,c),set()) if status=='COMPLETED' and d}
+        def unique_date(j,c):
+            records=tasks.get((j,c),set())
+            if len(records)==1 and completions(j,c):
+                return next(iter(completions(j,c)))
+            return None
+        dates={j:unique_date(j,'5240T') for j in jobs.get(u,())}
+        if not dates:
+            reasons[u].add('No mapped job')
+        elif not any(dates.values()):
+            reasons[u].add('No unambiguous completed 5240T')
+        if len(dates)>1:
+            reasons[u].add('Multiple jobs Â· confirm scope')
+        if not rts.get(u):
+            reasons[u].add('No current RTS primary job')
+        for e,d,flag,booked in rows:
+            flags[flag or 'blank']+=1
+            if not e or not d:
+                reasons[u].add('Missing event ID or call time')
+                continue
+            evidence=f'{d} Â· event {e} Â· TEST_CALL {flag or "blank"}'
+            hits[names[1]][u].add(evidence)
+            for j in rts.get(u,()):
+                for a in completions(j,'5240T'):
+                    if a<d:
+                        hits[names[2]][u].add(f'{evidence} Â· {j} Â· 5240T {a}')
+            if not START<=d<END:
+                reasons[u].add('Call start outside period')
+                continue
+            approval=None
+            if history is not None:
+                records=history.get(u,set())
+                latest=max((t for t,v in records if t and t<=d),default=None)
+                choices={v for t,v in records if t==latest}
+                if not latest or any(t is None for t,v in records) or len(choices)!=1:
+                    reasons[u].add('Missing or ambiguous approval history')
+                elif latest==d:
+                    reasons[u].add('Decision on call day')
+                elif choices<=approved:
+                    approval=latest
+                    hits[names[7]][u].add(f'{evidence} Â· approved {latest}')
+                else:
+                    reasons[u].add('Latest decision was not affirmative')
+            for j,a in dates.items():
+                if not a or a>=d:
+                    if a:
+                        reasons[u].add('Call on or before a 5240T date')
+                    continue
+                detail=f'{evidence} Â· {j} Â· 5240T {a}'
+                hits[names[3]][u].add(detail)
+                if booked:
+                    hits[names[4]][u].add(detail)
+                if flag=='1':
+                    hits[names[5]][u].add(detail)
+                b=unique_date(j,'5640T')
+                if b and b<d:
+                    hits[names[6]][u].add(f'{detail} Â· 5640T {b}')
+                if approval:
+                    text=f'{detail} Â· approved {approval}'
+                    hits[names[8]][u].add(text)
+                    if booked:
+                        hits[names[9]][u].add(text)
+                    if b and b<d:
+                        hits[names[10]][u].add(f'{text} Â· 5640T {b}')
+    return hits,reasons,names[8 if history is not None else 3],flags,bad
+
+def render(result,hq,tables,profile):
+    out=['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>911 discovery</title><style>'+STYLE+'</style><main><header><h1>911 testing after audit</h1>',
+         f'{h(profile)} Â· October 24 â November 22, 2026 Â· {datetime.now():%Y-%m-%d %H:%M}</header>']
+    def table(head,rows):
+        return '<div class="scroll"><table><tr>'+''.join('<th>'+h(x)+'</th>' for x in head)+'</tr>'+''.join('<tr>'+''.join('<td>'+h(v)+'</td>' for v in row)+'</tr>' for row in rows)+'</table></div>'
+    if result:
+        hits,reasons,main,flags,bad,stats=result
+        days,active,covered,eligible,mapped,suspect=stats
+        selection=set(hits[main])
+        universe=set(hits['All sites with records'])
+        out+=['<section><h2>'+h(main)+'</h2>',
+              (f'<b>{len(selection)} candidate sites</b>' if mapped else '<b>Insufficient mapping coverage</b>'),
+              f'<p>{len(universe)} sites with records Â· {eligible} with dated events in period Â· {mapped} with at least one matching cell-day. {covered} of {active} active days have history loads.</p>',
+              '<p>Match SETUP_ECGI_DEC to ECGI on the call day. Count a site once if any event has one distinct direct job on that cell-day and a completed 5240T from an earlier day. Check 5640T on that same job separately.</p>',
+              f'<p>{suspect} matched cell-day/job/date combinations show 1950 or 2050 on January 1. Task dates come from IWM_TASK_DETAILS.ACTUAL_END. Both suspicious dates are excluded.</p>']
+        if covered<active or mapped<eligible or not mapped:
+            out+=['<p><mark>Partial or missing coverage</mark> Zero matches do not clear a site. Check ECGI formats and available history. December loads are never substituted for earlier days.</p>']
+        if not os.getenv('APPROVAL_SOURCE'):
+            out+=['<mark>Approval source unavailable</mark><p>These are candidates based on task completion. Approval, commercial launch and test necessity remain unverified.</p>']
+        else:
+            out+=['<p>Approval history uses '+h(os.getenv('APPROVAL_SOURCE'))+'. Latest site decision through the call date must be affirmative and earlier than the call. Missing dates, ties with different decisions and same-day decisions cannot qualify. Confirm the decision applies to the work being tested.</p>']
+        out+=['<p>HQ comparison uses '+(f'{len(hq)} unique USIDs.' if hq is not None else 'no workbook. Supply --hq to compare exact IDs.')+'</p></section>',
+              '<section><h2>Which rules change the count?</h2><p>Each row counts distinct sites independently. Expand a rule below to see the actual differences.</p>']
+        def counts(k):
+            ids=set(hits[k])
+            if k.startswith('ECGI') and not mapped:
+                return [k,'Unavailable']+(['â']*3 if hq is not None else [])
+            return [k,len(ids)]+([len(ids & hq),len(ids-hq),len(hq-ids)] if hq is not None else [])
+        out.append(table(['Selection','Sites']+(['In both','Oracle only','HQ only'] if hq is not None else []),[counts(k) for k in hits]))
+        for k,records in hits.items():
+            if k.startswith('ECGI') and not mapped:
+                continue
+            found=set(records)
+            out.append('<details><summary>'+h(k)+'</summary>')
+            groups=[('Oracle only',found-hq),('HQ only',hq-found),('Both',found&hq)] if hq is not None else [('Candidates',found)]
+            for title,group in groups:
+                def example(u):
+                    if u in records:
+                        return min(records[u])
+                    if u not in universe:
+                        return 'No CALL_DATE record in window'
+                    return 'No qualifying match for this rule'
+                out.append('<details><summary>'+h(title)+' Â· '+str(len(group))+'</summary>'+table(['USID','Example evidence','Site observations'],[(u,example(u),' Â· '.join(sorted(reasons.get(u,())))) for u in sorted(group)])+'</details>')
+            out.append('</details>')
+        out+=['</section><section><h2>How to read the results</h2>',
+              '<p>Same-day loads are a linkage assumption. They do not prove which job triggered a test. Only non-ECGI rules use RTS or an optional site mapping. The original rule mirrors the earlier report using CALL_DATE, any event ID and any earlier completed 5240T on a current RTS job. Other task rules also require the call start day to be in range and one consistent completion date and status per job and task. A site qualifies if any mapped job meets the rule. An old or unrelated job may qualify.</p>',
+              '<p>Booking means a matching input ID exists. A test flag of 1 is a separate sensitivity check. The two-task rule requires the same job, which can exclude sites with different jobs for the two milestones. All comparisons use later calendar days. The source may instead use event ACTV dates. Similar counts alone cannot establish identical selection.</p>',
+              '<p>Observed TEST_CALL values Â· '+h(', '.join(sorted(flags)))+'</p><p>Data checks Â· '+h(dict(bad) or 'No missing site or timestamp observed')+'</p>',
+              '<details><summary>Oracle queries</summary><pre style="overflow:auto">'+h('\n'.join([CALL_SQL,DAYS_SQL,HISTORY_SQL,RTS,TASKS,source('JOB_SOURCE',2) or '',source('APPROVAL_SOURCE',3) or '']))+'</pre></details></section>']
+    out+=['<section><h2>Oracle source candidates</h2><p>Column names are leads only. Verify the decision, effective date and key before using a mapping. No source is selected automatically.</p>']
+    if isinstance(tables,str):
+        out.append(h(tables))
+    else:
+        out.append(table(['Table or view','Potential fields'],[(k,', '.join(v)) for k,v in tables.items()]) if tables else 'No matching columns in the selected schemas.')
+    out.append('</section></main></html>')
+    return ''.join(out)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--connection',choices=['db','npr'],default='db')
+    p.add_argument('--env-file',type=Path,default=ROOT/'.env')
+    p.add_argument('--hq',type=Path,help='Optional workbook or CSV. Only USIDs are compared.')
+    p.add_argument('--catalog-only',action='store_true')
+    p.add_argument('--owners',default='E911,ENMT_ECOMP,ADAPT')
+    p.add_argument('--thin',action='store_true')
+    p.add_argument('--out',type=Path)
+    args=p.parse_args()
+    result=None
+    with connect(args.env_file,args.thin,args.connection) as db, db.cursor() as cur:
+        import oracledb
+        db.call_timeout=120000
+        cur.arraysize=1000
+        cur.execute('SET TRANSACTION READ ONLY')
+        try:
+            tables=catalog(cur,[v.strip().upper() for v in args.owners.split(',') if v.strip()])
+        except oracledb.DatabaseError as exc:
+            tables='Column search failed. '+str(exc).splitlines()[0]
+        if not args.catalog_only:
+            result=load(cur)
+            for label,sites in result[0].items():
+                if label.startswith("ECGI") and not result[-1][4]:
+                    continue
+                print(label,len(sites))
+    # No Excel input before independent discovery is complete.
+    hq=None
+    if result and args.hq:
+        hq={uid(u) for u in workbook(args.hq)}
+    target=args.out or ROOT/(('catalog_' if args.catalog_only else 'discovery_ecgi_')+args.connection+'.html')
+    if target.suffix.lower()!='.html':
+        p.error('Use an HTML output path')
+    target.write_text(render(result,hq,tables,args.connection.upper()),encoding='utf-8')
+    print('Report:',target.resolve())
+
+if __name__=='__main__':
+    main()
