@@ -1,0 +1,475 @@
+"""Python 3.10+. python -m pip install openpyxl oracledb python-dotenv
+python audit_911_v3.py [workbook.xlsx or sites.csv] [--connection db|npr]
+Use --demo to preview. Thick mode is the default. See --help for other options.
+"""
+import csv
+import argparse
+import os
+import re
+from collections import defaultdict, Counter
+from datetime import date, datetime
+from html import escape
+from pathlib import Path
+from statistics import mean
+
+ROOT = Path(__file__).resolve().parent
+START, END = date(2026,10,24), date(2026,11,23)
+
+def clean(x):
+    if x is None:
+        return ''
+    if isinstance(x,float) and x.is_integer():
+        return str(int(x))
+    return str(x).strip()
+
+def day(x):
+    if isinstance(x, datetime):
+        return x.date()
+    if isinstance(x, date):
+        return x
+    if isinstance(x,(int,float)):
+        from openpyxl.utils.datetime import from_excel
+        return day(from_excel(x))
+    for fmt in ('%Y-%m-%d','%m/%d/%Y','%Y-%m-%d %H:%M:%S','%m/%d/%y','%d-%b-%Y'):
+        try:
+            return datetime.strptime(clean(x),fmt).date()
+        except ValueError:
+            pass
+    return None
+
+def ids(x):
+    return sorted(set(re.split(r'[,;/|\s]+',clean(x).strip(' ,;/|')))-{''})
+
+def read_rows(rows):
+    # Prefer column names. Use Excel positions only for the recognizable HQ layout.
+    def norm(x):
+        return re.sub('[^a-z0-9]', '',clean(x).lower())
+    header=next(rows,())
+    names=[norm(v) for v in header]
+    layout=len(names)>=27 and '5240' in names[4] and 'test' in names[8] and '5640' in names[21]
+    def col(pos,*aliases):
+        for alias in aliases:
+            if norm(alias) in names:
+                return names.index(norm(alias))
+        if layout and pos<len(names):
+            return pos
+        return None
+    cols=dict(usid=col(0,'USID'), jobs=col(4,'IWM job (5240T closed)','IWM job','IWM job number'),
+        closed=col(5,'IWM 5240T closed','5240T completed'), decision=col(6,'Pre-Launch decision'),
+        approval=col(7,'Pre-Launch approval date'), events=col(8,'ENMT Call Test ID','Test Event ID','schedule_id'),
+        activity=col(9,'Test event ACTV Date'),quad=col(20,'Quad'),other=col(21,'IWM 5640T job (latest completed)','IWM 5640T job'),
+        status=col(22,'IWM 5640T status'),trueup=col(23,'IWM 5640T completed'),hq=col(26,'Calls at site'),
+        after=col(30,'Calls after 5640T day'))
+    for field in ('usid','jobs','events'):
+        if cols[field] is None:
+            raise ValueError('Missing '+field+' column. Use HQ Source Data or a CSV with USID, IWM job and Test Event ID.')
+    sites={}
+    for n,row in enumerate(rows,2):
+        if not any(clean(v) for v in row):
+            continue
+        r={k:row[i] if i is not None and i<len(row) else None for k,i in cols.items()}
+        key=clean(r.pop('usid'))
+        if not key.isdigit() or int(key) in sites:
+            raise ValueError(f'Invalid or repeated USID on row {n}. Resolve before counting.')
+        events=ids(r['events'])
+        if any(not e.isdigit() for e in events):
+            raise ValueError(f'Check event IDs on row {n}: {events}')
+        r['events']=set(map(int,events))
+        for k in ('jobs','other'):
+            r[k]=ids(r[k])
+        for k in ('approval','closed','activity','trueup'):
+            r[k]=day(r[k])
+        for k in ('decision','quad','status','hq','after'):
+            r[k]=clean(r[k]).upper()
+        sites[int(key)]=r
+    if not sites:
+        raise ValueError('No usable sites. Check saved Excel values.')
+    return sites
+
+def workbook(path):
+    if path.suffix.lower()=='.csv':
+        with path.open(encoding='utf-8-sig',newline='') as f:
+            return read_rows(csv.reader(f))
+    from openpyxl import load_workbook
+    book=load_workbook(path,read_only=True,data_only=True)
+    try:
+        return read_rows(book['Source Data'].iter_rows(values_only=True,max_col=37))
+    finally:
+        book.close()
+
+def connect(env,thin,profile):
+    import oracledb
+    from dotenv import load_dotenv
+    load_dotenv(env,override=False)
+    suffix='_NPR' if profile=='npr' else ''
+    keys=['DB_'+name+suffix for name in ('USER','PASSWORD','DSN')]
+    missing=[k for k in keys if not os.getenv(k)]
+    if missing:
+        raise ValueError('Missing settings in '+str(env)+': '+', '.join(missing))
+    if not thin:
+        lib=os.getenv('ORACLE_CLIENT_LIB_DIR')
+        oracledb.init_oracle_client(**({'lib_dir':lib} if lib else {}))
+    user,pwd,dsn=(os.environ[k] for k in keys)
+    return oracledb.connect(user=user,password=pwd,dsn=dsn)
+
+# The phone number stays in Oracle. Rank is local to a site within one batch.
+CALLS = """
+SELECT c.usid, c.schedule_id, TO_DATE(TO_CHAR(c.call_begin_time,'YYYYMMDDHH24MISS'),'YYYYMMDDHH24MISS'),
+       DENSE_RANK() OVER (PARTITION BY c.usid ORDER BY c.msisdn, TO_CHAR(c.call_begin_time,'YYYYMMDDHH24MISS')),
+       c.validation_passed, c.test_call, CASE WHEN c.msisdn IS NULL THEN 1 ELSE 0 END
+FROM e911.e911_psapsim_call_details_lte c
+WHERE c.usid IN ({sites}) AND c.schedule_id IN ({events})
+"""
+TASKS = """
+SELECT t.iwm_job_number, t.task_milestone_code, t.task_milestone_status, t.actual_end
+FROM e911.iwm_task_details t
+WHERE TRIM(t.iwm_job_number) IN ({jobs}) AND t.task_milestone_code IN ('5240T','5640T')
+"""
+
+def binds(values,prefix,params):
+    keys=[]
+    for i,value in enumerate(values):
+        key=prefix+str(i)
+        params[key]=value
+        keys.append(':'+key)
+    return ','.join(keys)
+
+def fetch(cur,sites):
+    calls=defaultdict(list)
+    tasks=defaultdict(set)
+    cur.arraysize=1000
+    cur.execute('SET TRANSACTION READ ONLY')
+    jobs=sorted({j for s in sites.values() for j in s['jobs']+s['other']})
+    for i in range(0,len(jobs),800):
+        params={}
+        cur.execute(TASKS.format(jobs=binds(jobs[i:i+800],'j',params)),params)
+        for job,code,status,end in cur:
+            tasks[clean(job),clean(code)].add((clean(status).upper(),day(end)))
+    for i in range(0,len(sites),25):
+        group=list(sites)[i:i+25]
+        events=sorted(set().union(*(sites[u]['events'] for u in group)))
+        if not events:
+            continue
+        if len(events)>1000:
+            raise ValueError('Reduce the site batch size. More than 1000 events in one batch.')
+        params={}
+        sql=CALLS.format(sites=binds(group,'s',params),events=binds(events,'e',params))
+        cur.execute(sql,params)
+        for u,e,ts,key,result,flag,missing in cur:
+            if int(e) in sites[int(u)]['events']:
+                calls[int(u)].append((int(e),ts,key,clean(result).upper(),clean(flag),missing))
+        print('Sites processed',min(i+25,len(sites)), '/',len(sites),flush=True)
+    return calls,tasks
+
+def milestone(jobs,code,tasks,expected,notes):
+    evidence=[]
+    dates=set()
+    for job in jobs:
+        rows=tasks.get((job,code),set())
+        evidence.append(job+' '+(', '.join(sorted((status or '?')+' '+str(d or 'â') for status,d in rows)) or 'missing'))
+        if len(rows)==1:
+            status,d=next(iter(rows))
+            if status=='COMPLETED' and d:
+                dates.add(d)
+                continue
+        notes.append(code+' missing, incomplete or conflicting on '+job)
+    if not jobs:
+        notes.append('No '+code+' job listed')
+    if len(dates)>1:
+        notes.append('Multiple '+code+' dates')
+    if expected and dates!={expected}:
+        notes.append(code+' differs from Excel '+str(expected))
+    # A single, unambiguous site date is required for the joint check.
+    valid=len(dates)==1 and not any(x.startswith(code+' missing') for x in notes)
+    return next(iter(dates)) if valid else None, ' / '.join(evidence) or 'â'
+
+def compare(times,d):
+    if not d or not times:
+        return 'Unknown'
+    if any(t.date()>d for t in times):
+        return 'Later'
+    return 'Same day' if any(t.date()==d for t in times) else 'Earlier'
+
+def evaluate(u,s,rows,tasks):
+    notes=[]
+    approved=s['approval'] if s['decision'] in ('Y','YES') else None
+    if not approved:
+        notes.append('Approval date or affirmative decision missing')
+    audit,audittext=milestone(s['jobs'],'5240T',tasks,s['closed'],notes)
+    trueup,truetext=milestone(s['other'],'5640T',tasks,s['trueup'],notes)
+    if s['status'] and {st for j in s['other'] for st,d in tasks.get((j,'5640T'),set())}!={s['status']}:
+        notes.append('5640T status differs from Excel')
+    seen=set()
+    physical=defaultdict(set)
+    flags=set()
+    eventdates=defaultdict(set)
+    gaps=0
+    flagged=set()
+    for e,ts,key,result,flag,missing in rows:
+        if e not in s['events']:
+            continue
+        seen.add(e)
+        flags.add(flag or 'blank')
+        if missing or ts is None:
+            gaps+=1
+            continue
+        if flag.upper() in {'1','Y','TRUE','YES'}:
+            flagged.add((ts,key))
+        physical[ts,key].add(result)
+        eventdates[e].add((ts,key))
+    if gaps:
+        notes.append(f'{gaps} rows lack phone or time and were excluded')
+    if not s['events']:
+        notes.append('No event IDs')
+    if s['events']-seen:
+        notes.append('Events missing in Oracle '+', '.join(map(str,sorted(s['events']-seen))))
+    times=sorted(t for t,k in physical if START<=t.date()<END)
+    if not times:
+        notes.append('No usable calls in period')
+    if len(times)!=len(physical):
+        notes.append(f'{len(physical)-len(times)} calls outside period')
+    if s['hq'] and clean(len(physical))!=s['hq']:
+        notes.append('Event call count differs')
+    if times and s['activity'] and times[0].date()!=s['activity']:
+        notes.append('First call differs from ACTV '+str(s['activity']))
+    results=Counter()
+    failed=[]
+    for (t,k),values in physical.items():
+        if not START<=t.date()<END:
+            continue
+        if values=={'PASSED'}:
+            results['passed']+=1
+        elif values and values<={'FAILED','FAIL'}:
+            results['failed']+=1
+            failed.append(t)
+        else:
+            results['unclear']+=1
+    if failed:
+        notes.append('Failure followed by another listed call' if max(times)>max(failed)
+                     else 'No later listed call after last failure in period')
+    if results['unclear']:
+        notes.append('Unknown or conflicting validation')
+    if flags and not flags<={'Y','YES','1','TRUE'}:
+        notes.append('Check TEST_CALL flag')
+    def timing(d):
+        result=compare(times,d)
+        return 'Unknown' if result!='Later' and (gaps or s['events']-seen) else result
+    cutoff=max(approved,audit) if approved and audit else None
+    flagged_later=sum(START<=t.date()<END and t.date()>cutoff for t,k in flagged) if cutoff else None
+    joint=timing(cutoff)
+    if joint=='Later' and not flagged_later:
+        notes.append('Later calls lack an affirmative TEST_CALL flag')
+    after=sum(t.date()>trueup for t,k in physical) if trueup else None
+    if after is not None and s['after'] and str(after)!=s['after']:
+        notes.append('Calls after 5640T differ')
+    details=[]
+    for e in sorted(s['events']):
+        data=eventdates[e]
+        window=sorted(t for t,k in data if START<=t.date()<END)
+        details.append(f'{e} Â· {len(window)} of {len(data)} in period'+
+                       (f' Â· {window[0]} to {window[-1]}' if window else ''))
+    # Compare one call at a time. Never combine evidence from different calls.
+    def first_vs(d, sequence):
+        if not d or not sequence or gaps or s['events']-seen:
+            return 'Unknown'
+        first=sequence[0].date()
+        return 'Before' if first<d else 'After' if first>d else 'Same day'
+    def phase(d,sequence):
+        if d:
+            return first_vs(d,sequence)
+        versions=[tasks.get((j,'5640T'),set()) for j in s['other']]
+        if versions and all(v=={('OPEN',None)} for v in versions):
+            return 'Open'
+        if versions and all(v=={('YET_TO_START',None)} for v in versions):
+            return 'Yet to start'
+        return 'Unknown'
+    both=max(audit,trueup) if audit and trueup else None
+    all_three=max(both,approved) if both and approved else None
+    def later_count(d):
+        return sum(t.date()>d for t in times) if d and times else None
+    if audit and trueup and trueup<audit:
+        notes.append('5640T predates 5240T. Check job history')
+    if s['jobs'] and s['other'] and set(s['jobs'])!=set(s['other']):
+        notes.append('Different job lists. Verify scope')
+    return dict(first5240=first_vs(audit,times),first5640=phase(trueup,times),
+        first_all=phase(trueup,sorted(t for t,k in physical)),true_result=timing(trueup),
+        pair=timing(both),triple=timing(all_three),pair_count=later_count(both),
+        triple_count=later_count(all_three),period_after=later_count(trueup),
+        triple_flag=sum(START<=t.date()<END and t.date()>all_three for t,k in flagged) if all_three else None,
+        usid=u,quad=s['quad'],approval=approved,audit=audit,first=times[0].date() if times else None,
+        last=times[-1].date() if times else None, joint=joint, ap=timing(approved), task=timing(audit), flagged=flagged_later,
+        gap=(times[0].date()-approved).days if times and approved else None,
+        hq=s['hq'],total=len(physical),period=len(times),notes=notes,details=details,
+        audittext=audittext,truetext=truetext,expected=s['closed'],trueup=trueup,after=after,
+        flags=', '.join(sorted(flags)),results=results,decision=s['decision'],rawapproval=s['approval'],
+        later=sum(t.date()>max(approved,audit) for t in times) if approved and audit else None)
+
+STYLE="""
+*{box-sizing:border-box}body{background:#f4f7f9;color:#163247;font:15px/1.5 system-ui;margin:0}
+main{max-width:1180px;margin:auto;padding:24px}header,section,article{background:white;border:1px solid #dce5eb;border-radius:12px;padding:20px;margin-bottom:16px}
+header{background:#113549;color:white}h1,h2,p{margin:0 0 10px}h1{font-size:28px}h2{font-size:19px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
+b{color:#086b67;font-size:28px;display:block}small{font-size:13px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:10px;text-align:left;border-bottom:1px solid #dae4ea;vertical-align:top}
+th{background:#e9f1f4;font-size:13px}summary{cursor:pointer;color:#006563;font-weight:600}
+.scroll{overflow:auto}input,select{padding:9px;border:1px solid #acc1ce;border-radius:6px;font:inherit;max-width:100%;margin-bottom:10px}
+mark{background:#ffefcd;padding:3px 6px;border-radius:4px}.good{color:#067263;font-weight:650}
+#sites td{white-space:nowrap}#sites details[open]{width:280px;white-space:normal;overflow-wrap:anywhere}#sites td:last-child{white-space:normal;min-width:210px}
+@media(max-width:650px){main{padding:9px}section{padding:12px}h1{font-size:23px}}
+@media print{input,select{display:none}.scroll{overflow:visible}body{font-size:10px}td,th{padding:4px}}
+"""
+def h(x):
+    return escape(clean(x) or 'â')
+
+def report(data,source,demo):
+    n=len(data)
+    def tally(field):
+        return sum(r[field]=='Later' for r in data)
+    def card(number,label):
+        return f'<article><b>{number}</b>{label}</article>'
+    def tr(*cells):
+        return '<tr>'+''.join('<td>'+h(c)+'</td>' for c in cells)+'</tr>'
+    def head(*cells):
+        return '<tr>'+''.join('<th>'+h(c)+'</th>' for c in cells)+'</tr>'
+    def total(field):
+        return sum(r[field] or 0 for r in data)
+    out=['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>911 test review</title><style>'+STYLE+'</style><main><header>',
+         '<mark>Sample data only Â· No Oracle connection</mark>' if demo else 'E911 &nbsp; / &nbsp; HQ workbook review',
+         '<h1>Did test calls follow pre-launch approval?</h1>',
+         f'<p>Oct 24 â Nov 22, 2026 &nbsp; Â· &nbsp; {h(source)} &nbsp; Â· &nbsp; Run {datetime.now():%Y-%m-%d %H:%M}</p></header>']
+    if n!=144 and not demo:
+        out.append(f'<p><mark>Expected 144 sites. Found {n}. Check workbook coverage.</mark></p>')
+    out+=['<div class="grid">',card(n,'Workbook sites'),card(tally('ap'),'After Excel approval'),
+          card(tally('task'),'After Oracle 5240T'),card(tally('triple'),'After approval and both tasks'),'</div>',
+          '<section><h2>Which sites need a closer look?</h2>',
+          f"<p><strong>{tally('triple')} sites</strong> had {total('triple_count')} calls after approval, 5240T and 5640T. Of these, {sum(bool(r['triple_flag']) for r in data)} sites had an affirmative test flag on at least one such call. Timing alone cannot tell us why the test was requested.</p>",
+          f"<p>For {sum(r['triple']=='Unknown' for r in data)} sites, evidence was insufficient to check all three dates. Different job IDs may describe different work at the same site.</p>",
+          '<details><summary>Approval and audit details</summary>', 
+          f"<p>{tally('joint')} of {n} sites had at least one listed event call on a later day than both the workbook approval and the completed Oracle audit. For {sum(r['joint']=='Unknown' for r in data)} sites, the evidence was insufficient to decide.</p>",
+          f"<p>Of those, <strong>{sum(bool(r['flagged']) for r in data)}</strong> had a later call marked TEST_CALL = 1, Y, YES or TRUE. Check local flag definitions before classifying the remaining calls.</p>",
+          '<p>Excel supplies the approval decision and site-to-job link. Oracle supplies call times and task records. These records alone cannot establish commercial launch, the purpose of a test, or whether it was unnecessary.</p>',
+          '</details><div class="scroll"><table>',head('Reference date','Later call','Same day onlyÂ¹','Earlier only','Unknown')]
+    for key,label in [('ap','Excel approval (Y)'),('task','Oracle 5240T audit'),('true_result','Oracle 5640T true-up'),('joint','Approval + 5240T'),('pair','5240T + 5640T'),('triple','Approval + both tasks')]:
+        counts=Counter(r[key] for r in data)
+        out.append(tr(label,*(counts[k] for k in ('Later','Same day','Earlier','Unknown'))))
+    out+=['</table></div><small>Â¹ Same day means at least one call that day and none later. The sequence within that day is unresolved. Each row counts sites once.</small></section>',
+          '<section><h2>First call versus any later call</h2><p>A site can start testing before 5640T and still have calls afterward. Each column below counts a site once per measure.</p>',
+          '<div class="scroll"><table>',head('5640T comparison','HQ summary','Oracle Â· all event dates','Oracle Â· in period')]
+    for label,ref in [('Before',133),('Same day',4),('After',1),('Open',4),('Yet to start',2),('Unknown',0)]:
+        out.append(tr(('First call Â· ' if label in ('Before','After','Same day') else 'Task or evidence Â· ')+label,
+                      'â' if demo else ref,*(sum(r[k]==label for r in data) for k in ('first_all','first5640'))))
+    out.append(tr('Sites with any later call','â' if demo else 3,sum(bool(r['after']) for r in data),tally('true_result')))
+    out.append(tr('Calls after 5640T','â' if demo else 57,total('after'),total('period_after')))
+    out+=['</table></div><small>HQ summary values come from the supplied 144-site screenshot. The Oracle columns use only listed events. Open and yet-to-start refer to current task status.</small>',
+          '<details><summary>First in-period call relative to both tasks</summary><div class="scroll"><table>']
+    labels=['Before','Same day','After','Open','Yet to start','Unknown']
+    out.append(head('5240T â / 5640T â',*labels))
+    for a in ('Before','Same day','After','Unknown'):
+        out.append(tr(a,*(sum(r['first5240']==a and r['first5640']==b for r in data) for b in labels)))
+    out+=['</table></div></details></section>',
+          '<section><h2>Call counts and timing</h2><div class="scroll"><table>',head('Measure','Workbook','Oracle comparison')]
+    counts=[int(r['hq']) for r in data if r['hq'].isdigit()]
+    out.append(tr('Calls on listed events',sum(counts) if len(counts)==n else 'Incomplete',f"{total('total')} all dates Â· {total('period')} in period"))
+    out.append(tr('Different counts where Excel provided a value','â',sum(bool(r['hq']) and str(r['total'])!=r['hq'] for r in data)))
+    out.append(tr('Calls after 5640T Â· all dates','See column AE',f"{total('after')} calls across {sum(bool(r['after']) for r in data)} sites Â· {sum(r['after'] is None for r in data)} unresolved sites"))
+    for label,quad,ref in [('All sites',None,'127.1'),('Quad 3','3','150.6'),('Quad 1/2','12','13.1')]:
+        gaps=[r['gap'] for r in data if r['gap'] is not None and (not quad or re.sub(r'[^0-9]','',r['quad'])==quad)]
+        out.append(tr(label+' Â· mean days',ref if not demo else 'â',f'{mean(gaps):.1f} days ({len(gaps)} sites)' if gaps else 'â'))
+    out+=['</table></div><small>Mean days uses the first in-period Oracle call minus the Excel approval date. HQ reference averages come from the supplied findings. Quad labels come from Excel. 5640T is supplier true-up, a separate milestone.</small></section>',
+          '<section><h2>Site evidence</h2><p>Open a USID for its jobs and events. The result compares calls with the latest of all three dates. Counts are Excel / Oracle all dates / Oracle in period.</p>',
+          '<input id="q" placeholder="Find USID" aria-label="Find USID"> <select id="f" aria-label="Filter"><option value="">All sites</option><option>Review notes</option><option>After 5640T</option><option>After both tasks</option><option value="Later">After all three</option><option>Same day</option><option>Earlier</option><option>Unknown</option></select> <span id="count"></span>',
+          '<div class="scroll"><table id="sites"><thead>',head('USID','Approval','5240T','5640T','First call','Last call','Result','Calls','Review notes'),'</thead><tbody>']
+    for r in sorted(data,key=lambda x:(not x['notes'],x['usid'])):
+        u=r['usid']
+        res=r['results']
+        lines=['First call vs 5240T Â· '+r['first5240'],'First call vs 5640T Â· '+r['first5640'],
+               'After 5640T in period Â· '+h(r['period_after']),'After both tasks Â· '+h(r['pair_count']),
+               'After all three Â· '+h(r['triple_count']),'Affirmative flags after all three Â· '+h(r['triple_flag']),
+               'Quad ' +r['quad'],f"Excel decision {r['decision']} Â· {h(r['rawapproval'])}",'Excel 5240T date '+h(r['expected']),
+               'Oracle 5240T '+r['audittext'],'Oracle 5640T '+r['truetext'],'Calls after 5640T all dates '+h(r['after']), 'Flagged after approval + 5240T '+h(r['flagged']),
+               'After approval + 5240T in period '+h(r['later']), 'TEST_CALL values across events '+r['flags'],
+               f"{res['passed']} passed Â· {res['failed']} failed Â· {res['unclear']} unclear in period"]+r['details']
+        out.append(f"""<tr data-u="{u}" data-pair="{r['pair']}" data-trueup="{r['true_result']}" data-result="{r['triple']}" data-note="{int(bool(r['notes']))}">
+        <td><details><summary>{u}</summary>{'<br>'.join(map(h,lines))}</details></td>""")
+        out.extend('<td>'+h(r[k])+'</td>' for k in ('approval','audit','trueup','first','last'))
+        out.append(f"""<td class="{'good' if r['triple']=='Later' else ''}">{r['triple']}</td>
+        <td>{h(r['hq'])} / {r['total']} / {r['period']}</td><td>{'<br>'.join(map(h,r['notes'])) or 'â'}</td></tr>""")
+    out+=['''</tbody></table></div></section><section><details><summary>How the review works</summary>
+    <ol><li>Read each USID in Source Data or the selected CSV, including sites missing from RTS. Use the jobs in E and V separately. No current RTS match is required.</li>
+    <li>Check E911.IWM_TASK_DETAILS for completed 5240T and 5640T rows with actual end dates. Conflicting dates or statuses require review.</li>
+    <li>Check E911.E911_PSAPSIM_CALL_DETAILS_LTE by USID and listed schedule IDs. Like HQ's SQL, include all TEST_CALL values. Check unexpected flags before interpreting the event as a test.</li>
+    <li>Count each phone and start time to the second once per site across listed events. Event counts may overlap. Compare calendar dates using CALL_BEGIN_TIME as stored. No phone numbers are exported.</li>
+    <li>Only explicit FAIL or FAILED values count as failures. Missing or conflicting results remain unclear. Follow-up means a later listed call at that site within the period. Other events and later dates are outside this check.</li></ol>
+    This review checks the supplied sites only. It cannot identify omissions outside the workbook.</details></section></main>
+    <script>
+    const q=document.querySelector('#q'), f=document.querySelector('#f');
+    function filterRows(){let count=0;for(const row of document.querySelectorAll('#sites tbody tr')){
+    row.hidden=!row.dataset.u.includes(q.value.trim()) || (f.value==='After 5640T'?row.dataset.trueup!=='Later':f.value==='After both tasks'?row.dataset.pair!=='Later':f.value==='Review notes'?row.dataset.note!=='1':!!f.value && row.dataset.result!==f.value);
+    if(!row.hidden)count++}document.querySelector('#count').textContent=count+' sites'}
+    q.oninput=f.onchange=filterRows;filterRows()
+    </script></html>''']
+    return ''.join(out)
+
+def sample():
+    data=[]
+    for i in range(6):
+        s=dict(events={101},jobs=['A'],other=['B'],decision='Y',approval=date(2026,11,5),
+            closed=date(2026,11,3),activity=None,quad='3' if i%2 else '1/2',hq='1',
+            trueup=date(2026,11,20),status='COMPLETED',after='0')
+        tasks={('A','5240T'):{('COMPLETED',s['closed'])},('B','5640T'):{('COMPLETED',s['trueup'])}}
+        rows=[(101,datetime(2026,11,[8,5,2,10,11,13][i],12),1,'PASSED','Y',0)]
+        if i in (0,5):
+            tasks['B','5640T']={('COMPLETED',date(2026,11,6 if i==0 else 13))}
+        if i==1:
+            tasks['B','5640T']={('OPEN',None)}
+        if i==3:
+            del tasks['A','5240T']
+        if i==4:
+            rows=[]
+        if i==5:
+            rows.append((101,datetime(2026,11,14,12),2,'FAILED','Y',0))
+        data.append(evaluate(90001+i,s,rows,tasks))
+    return data
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('xlsx',nargs='?',type=Path)
+    p.add_argument('--connection',choices=('db','npr'),default='db')
+    p.add_argument('--output-dir',type=Path)
+    p.add_argument('--env','--env-file',type=Path,default=ROOT/'.env')
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument('--thin',action='store_true')
+    mode.add_argument('--thick',action='store_true',help='Default')
+    p.add_argument('--check-input',action='store_true',help='Validate input without Oracle')
+    p.add_argument('--demo',action='store_true')
+    p.add_argument('--out',type=Path)
+    args=p.parse_args()
+    if args.demo:
+        data=sample()
+        source='Illustration'
+    else:
+        path=args.xlsx
+        if not path:
+            files=list(ROOT.glob('main_ENMT*5640T*.xlsx'))
+            if len(files)!=1:
+                p.error('Pass the workbook path explicitly, e.g. python audit_911_v3.py "HQ.xlsx"')
+            path=files[0]
+        sites=workbook(path)
+        source=path.name+' Â· '+args.connection.upper()
+        print(len(sites),'sites loaded')
+        print('Sites with events, jobs and approval dates:',sum(bool(s['events'] and s['jobs'] and s['approval']) for s in sites.values()))
+        if args.check_input:
+            return
+        with connect(args.env,args.thin,args.connection) as db, db.cursor() as cur:
+            db.call_timeout=120000
+            calls,tasks=fetch(cur,sites)
+        data=[evaluate(u,s,calls[u],tasks) for u,s in sites.items()]
+    dest=args.out or (args.output_dir or ROOT)/('audit_preview_v3.html' if args.demo else 'audit_911_v3_'+args.connection+'.html')
+    if dest.suffix.lower()!='.html':
+        p.error('Output must be an HTML file')
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    dest.write_text(report(data,source,args.demo),encoding='utf-8')
+    print('Report:',dest.resolve())
+
+if __name__=='__main__':
+    main()
