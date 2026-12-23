@@ -1,0 +1,2048 @@
+"""E911 | IMS, routing, repeated attempts and Phase 2. Requires Python 3.10+ and DuckDB (pip install duckdb).
+    python e911_repeat_study_v2.py --self-test
+    python e911_repeat_study_v2.py --preflight
+    python e911_repeat_study_v2.py --data-dir "C:\\path\\to\\data"
+    python e911_repeat_study_v2.py --studies mme ims retries sip routing paths p2
+Put the two master CSVs in data/ beside this script, or pass --data-dir.
+The MME study reads its own flags and PSL timestamps from the GMLC master.
+IDs, grouping rules, window settings and optional source fields are configured below.
+This local analysis is descriptive. It does not create SIP alerts or infer a failed node.
+Input files remain read-only. Work in an approved local directory with free spill space.
+The report contains local operational data including PSAP, time, cell and host examples. Keep it local.
+"""
+from __future__ import annotations
+import argparse
+import csv
+from datetime import date, datetime
+from html import escape
+from math import sqrt
+from pathlib import Path
+import tempfile
+import duckdb
+
+# ---------- Edit here or use --help ----------
+DATA_DIR = Path(__file__).resolve().parent / "data"
+GMLC = "e911_lte_master_gmlc_v2.csv"
+IMS = "e911_lte_master_ims_v2.csv"
+START, SPLIT, STOP = "2026-11-11", "2026-12-11", "2026-12-21"  # UTC, stop exclusive
+MEMORY, THREADS = "5GB", 3
+IMS_TIME_COLUMN = "auto"  # Without a verified clock, leave IMS outcomes unlinked.
+IMS_SHIFT_SECONDS = 0     # Only change after verifying the source clock.
+MAX_SKEW = 300
+BAD_PSAP = {"0", "-1", "UNKNOWN", "NULL", "N/A", "NA", "NONE"}  # Align with source rules.
+G_COLUMNS = dict(cid="UNIQ911_CID", t="CALL_BEGIN_TIME_UTC", dur="CALL_DURATION_SEC",
+                 p="P2_SUCCESS", cell="SETUP_ECGI_DEC", ps="PSAP_ID", dev="IMEI",
+                 complete="COMPLETE_CALL", exc="EXCEPTION_FLAG", test="TEST_CALL",
+                 sim="PSAP_SIM_CALL", access="UMTS_PRESENCE")
+I_COLUMNS = dict(cid="UNIQ911_CID", outcome="CLASSIFICATION", idev="MO_IMEI")
+# Optional fields apply only when present. Verify units and category meanings before use.
+# Supply actual column names, never data values. Absent optional fields are shown in the report.
+G_EXTRA = dict(fallback="ROUTE_FALLBACK", default_flag="DEFAULT_ROUTED_CALL",
+   lbr_try="LBR_ATTEMPTED", lbr_ok="LBR_SUCCESS", ps_diff="LBR_PSAP_DIFF",
+   esrk_diff="ESRK_MISMATCH", site_id="USID", sip_sec="SIP_DELAY_SEC")
+I_EXTRA = dict(p_leg="ORIG_PCSCF_1",e_leg="ORIG_E_CSCF_1",s_leg="TERM_E911_SBC_1",
+   provider_id="ESINET_PROVIDER",service_id="SERVICE",term_id="TERM_LEG",
+   legs_id="CDRS_LEGS",session_id="SESSIONID",ims_cell="ECGI_DEC")
+# December study uses these GMLC fields directly. The first result always comes from
+# PL_RESULT_CODE. ALLOCATES_RESULT_CODE is optional and only used for later-index checks.
+MME_FIELDS = dict(node_raw="MME_NAME",pool_raw="MME_POOL_NAME",psl_raw="PL_RESULT_CODE",
+          sent_raw="PSL_FIRST_SENT_TIME",response_raw="PSL_FIRST_RESPONSE_TIME",
+          lsr_raw="USED_IN_LSR",locate_raw="P2_LOCATE",alloc_raw="ALLOCATES_RESULT_CODE")
+FOCUS = ("M-NC-N","M-NC-E")
+BASE_FROM, BASE_UNTIL = "2026-11-11","2026-12-14"  # Tue\u2013Fri only, end exclusive
+INC_FROM, INC_UNTIL, FOLLOW_UNTIL = "2026-12-15","2026-12-19","2026-12-21"
+G_EXTRA.update(MME_FIELDS)
+STUDIES = ("mme","ims", "retries", "sip", "routing", "paths", "p2")
+SELECTED_STUDIES = STUDIES  # e.g. ("ims","retries","routing")
+MIN_DEVICES = 3
+# --------------------------------------------
+
+def quote(x):
+    return "'" + str(x).replace("'", "''") + "'"
+
+def ident(x):
+    return '"' + str(x).replace('"', '""') + '"'
+
+def read_source(db, path, cols, is_ims=False, time_col="auto"):
+    source = ("read_csv(" + quote(path.as_posix()) +
+              ",header=true,all_varchar=true,delim=',',sample_size=20000,ignore_errors=false)")
+    columns = {r[0].strip().upper():r[0] for r in db.execute("DESCRIBE SELECT * FROM "+source).fetchall()}
+    mapping = dict(cols)
+    if is_ims:
+        if time_col.lower() == "auto":
+            time_col = "STARTTIMEHUMAN" if "STARTTIMEHUMAN" in columns else ""
+        if time_col:
+            mapping["it"] = time_col
+    fields = []
+    for key, name in mapping.items():
+        if name.upper() not in columns:
+            raise ValueError(f"{path.name} lacks {name}. Check the mappings at the top.")
+        fields.append(f"nullif(trim({ident(columns[name.upper()])}), '') as {ident(key)}")
+    extras = I_EXTRA if is_ims else G_EXTRA
+    for key,name in extras.items():
+        present = columns.get((name or "").upper())
+        expr = f"nullif(trim({ident(present)}), '')" if present else "NULL::VARCHAR"
+        fields.append(f"{expr} AS {ident(key)}")
+        db.execute("INSERT INTO fields VALUES (?,?,?,?)",[
+            "IMS" if is_ims else "GMLC",key,name or "Disabled",present is not None])
+    if is_ims and not time_col:
+        fields.append("NULL::VARCHAR as it")
+    db.execute("CREATE VIEW "+("ir" if is_ims else "gr")+" AS SELECT "+
+               ",".join(fields)+" FROM "+source)
+    return time_col
+
+def stage(db, folder, start, split, stop, time_col, shift):
+    start, split, stop = map(date.fromisoformat, (start, split, stop))
+    if not start < split < stop:
+        raise ValueError("Expected start < split < stop, all UTC dates.")
+    clock=read_masters(db,folder,time_col)
+    # Same expressions as the full run, limited to a small sample for format diagnosis.
+    db.execute("CREATE TEMP TABLE input_diagnostics(page varchar)")
+    db.execute("INSERT INTO input_diagnostics VALUES (?)",[format_profile(db)])
+    q = db.execute
+    q("SET TimeZone='UTC'")
+    q(r"""CREATE MACRO stamp(v) AS
+       coalesce(try_cast(v as timestamptz)::timestamp,
+          try_strptime(regexp_replace(regexp_replace(v,' UTC$',''),'([.][0-9]{6})[0-9]+','\1'),
+          ['%d-%b-%y %I.%M.%S.%f %p','%d-%b-%y %I.%M.%S %p',
+           '%d-%b-%Y %I.%M.%S.%f %p','%d-%b-%Y %I.%M.%S %p',
+           '%d-%b-%y %H:%M:%S','%m/%d/%Y %H:%M:%S']))""")
+    q("""CREATE MACRO flag(v) AS CASE WHEN upper(v) IN ('Y','1','TRUE') THEN 1
+           WHEN upper(v) IN ('N','0','FALSE') THEN 0 END""")
+    q("""CREATE MACRO known(v) AS CASE WHEN upper(trim(v)) NOT IN
+           ('','NA','N/A','NONE','UNKNOWN','NULL','-','?','NAN') THEN upper(trim(v)) END""")
+    q("""CREATE MACRO classof(v) AS CASE
+           WHEN known(v) IS NULL THEN 'Unknown'
+           WHEN upper(v)='ANSWERED' THEN 'Answered'
+           WHEN upper(v) IN ('RNA','RING NO ANSWER','RING_NO_ANSWER','RING-NO-ANSWER')
+               THEN 'RNA'
+           WHEN upper(v)='BLOCKED' THEN 'Blocked'
+           WHEN upper(v)='DROPPED' THEN 'Dropped'
+           WHEN upper(v) LIKE 'REDIRECT%' THEN 'Redirect'
+           ELSE 'Other' END""")
+    q("""CREATE MACRO token(v) AS CASE WHEN regexp_full_match(v,'[A-Za-z0-9_. -]{1,80}')
+            AND NOT regexp_matches(v,'[0-9]{12,}') THEN known(v) END""")
+    q("""CREATE MACRO switchof(oldval,newval) AS CASE WHEN oldval is null OR newval is null
+           THEN 'Unknown' WHEN oldval=newval THEN 'Same' ELSE 'Changed' END""")
+    reject = ",".join(map(quote,sorted(BAD_PSAP)))
+    q(f"""CREATE TABLE g AS
+          WITH z AS (SELECT row_number() OVER () gid, good_id(cid) cid, stamp(t) t0,
+             coalesce(test='0' and sim='0',false) real_call,token(node_raw) node0,
+             token(pool_raw) pool0, first_result(psl_raw) first0,
+             result_kind(psl_raw) first_status,
+             regexp_matches(psl_raw,'(^|[^0-9])3002([^0-9]|$)') mentions_3002,
+             case when lsr_raw in ('0','1') then cast(lsr_raw as integer) end lsr0,
+             case when locate_raw in ('0','1') then cast(locate_raw as integer) end locate0,
+             sent_raw, response_raw, alloc_raw,
+             coalesce(exc='0',false) as ordinary,
+             CASE WHEN known(fallback) IS NULL THEN NULL
+               WHEN upper(fallback) LIKE 'NO FALLBACK%' THEN 0
+               ELSE 1 END fb,
+             case when known(fallback) is null then 'Unknown'
+                  when upper(fallback) like 'NO FALLBACK%' then 'No fallback'
+                  when regexp_matches(upper(fallback),'WDLS.*[^0-9]44([^0-9]|$)') then 'WDLS 44'
+                  when regexp_matches(upper(fallback),'WDLS.*[^0-9]50([^0-9]|$)') then 'WDLS 50'
+                  when upper(fallback) like '%WDLS%' then 'WDLS other'
+                  else 'Other recorded' end reason,
+             flag(default_flag) def_route,case when flag(lbr_try)=1 then 1-flag(lbr_ok) end lbr_fail,
+             flag(ps_diff) ps_mismatch,flag(esrk_diff) esrk_mismatch,
+             token(site_id) site,case when try_cast(sip_sec as double) between 0 and 86400
+                 then try_cast(sip_sec as double) end sip_delay, try_cast(dur as double) secs,
+             case when p in ('0','1') then cast(p as integer) end p2,
+             case when upper(ps) not in ({reject}) then ps end ps, known(cell) cell, device(dev) dev,
+             coalesce(upper(complete)='Y' and exc='0' and test='0' and sim='0'
+                      and known(access) is not null and not regexp_matches(known(access),'WI[ _-]*FI'),false) as clean,
+             coalesce(test='0' and sim='0' and known(access) is not null and not regexp_matches(known(access),'WI[ _-]*FI'),false) as in_scope
+             FROM gr)
+          SELECT *, case when secs between 0 and 86400*7 then t0+secs*interval '1 second' end t1,
+                 cid is not null and count(*) over(partition by cid)=1 as uniq
+          FROM z""")
+    # Native IMS population is retained even when it does not have a GMLC partner.
+    q(f"""CREATE TABLE im AS WITH parsed AS (
+       SELECT *,leg_record(p_leg) lp,leg_record(e_leg) le,leg_record(s_leg) ls FROM ir)
+       SELECT row_number() over() iid,good_id(cid) cid,session_id,device(idev) idev,
+       upper(outcome) cls,stamp(it)+interval '{int(shift)} seconds' ti,known(ims_cell) icell,
+       token(service_id) svc, token(term_id) term,token(legs_id) legs,token(provider_id) provider,
+       usable_host(lp.host) pc, usable_host(le.host) ec, usable_host(ls.host) sbc,
+       lp.code pcode, le.code ecode, ls.code scode,
+       p_leg is not null pseen, e_leg is not null eseen,s_leg is not null sseen
+       FROM parsed""")
+    q("""CREATE TABLE i AS SELECT cid,count(*) nr,min(cls) cls,min(idev) idev,
+           min(ti) ti, min(iid) iid FROM im where cid is not null group by cid""")
+    by_time = (f"WHEN ti is null THEN 'Bad IMS time' WHEN abs(epoch(ti-t0))>{MAX_SKEW} "
+               "THEN 'Time mismatch'") if clock else "WHEN true THEN 'No IMS clock'"
+    q(f"""CREATE TABLE events AS
+       WITH c AS (SELECT g.gid,g.cid,g.t0,g.t1,g.dev,g.secs,g.ps,g.cell,g.clean,g.ordinary,g.p2,g.uniq,
+       i.cls,i.ti,i.idev,i.iid,
+       CASE WHEN NOT uniq THEN 'Nonunique or missing GMLC ID'
+            WHEN nr is null THEN 'No IMS ID' WHEN nr<>1 THEN 'Multiple IMS rows'
+            WHEN dev is null AND idev is null THEN 'Both keys missing'
+            WHEN dev IS NULL THEN 'GMLC key missing' WHEN idev IS NULL THEN 'IMS key missing'
+            WHEN dev=idev THEN 'Same' ELSE 'Different' END device_check,
+       CASE WHEN NOT uniq THEN 'Bad GMLC ID' WHEN nr is null THEN 'No IMS ID'
+            WHEN nr<>1 THEN 'Duplicate IMS ID'
+            {by_time}
+            WHEN known(cls) is null THEN 'Missing classification' ELSE 'Linked' END as link
+       FROM g LEFT JOIN i USING(cid)
+       WHERE t0 >= TIMESTAMP '{start}' AND t0 < TIMESTAMP '{stop}' AND in_scope)
+       SELECT * EXCLUDE(cls,idev), CASE WHEN link='Linked' THEN cls END as label,
+          CASE WHEN t0<TIMESTAMP '{split}' THEN 'Early' ELSE 'Later' END as period,
+          date_trunc('hour',t0) as hr
+       FROM c""")
+    # An entirely absent source hour cannot count as evidence of no repeat.
+    q(f"""CREATE TABLE availability AS
+       WITH hours AS (select unnest(generate_series(timestamp '{start}',
+              timestamp '{stop}' - interval '1 hour',interval '1 hour')) AS hr),
+       h AS (select hr,count(*) n from events group by hr)
+       select hr,coalesce(n,0) n,
+         sum(case when n is null then 1 else 0 end) over(order by hr) gaps
+       from hours left join h using(hr)""")
+    q(f"""CREATE TABLE ordered_index AS
+       WITH ordered AS (
+        SELECT gid,cid,period,dev,t0,t1,secs,ps,cell,p2,clean,ordinary,uniq,link,label,iid,
+          max(coalesce(t1,t0)) over(partition by dev order by t0,cid
+                     rows between unbounded preceding and 1 preceding) prev_end,
+          count(*) over(partition by dev,t0) as ties,
+          count(*) over(partition by dev,period) as total_dev,
+          lead(gid) over w ngid,lead(gid,2) over w third_gid,lead(t0,3) over w nt3,
+          lead(uniq,2) over w third_valid,lead(t1) over w next_end,
+          lead(t0) over w nt, lead(uniq) over w nu, lead(p2) over w np,
+          lead(secs) over w nd, lead(label) over w nl, lead(cell) over w nc,
+          lead(clean) over w nclean, lead(t0,2) over w nt2
+        FROM events WHERE dev is not null
+        WINDOW w AS (partition by dev order by t0,cid)
+       ), candidates AS (
+        SELECT *, epoch(nt-t1) as gap_s, t0-interval '600 seconds' lb,
+               t1+interval '600 seconds' ub
+        FROM ordered WHERE uniq and ordinary and t1 is not null
+       )
+       SELECT c.* exclude(lb,ub), CASE
+         WHEN lb < TIMESTAMP '{start}' OR ub >= CASE WHEN period='Early'
+           THEN TIMESTAMP '{split}' ELSE TIMESTAMP '{stop}' END THEN 'Window edge'
+         WHEN a.n is null or b.n is null or a.n=0 or b.gaps<>a.gaps THEN 'Coverage gap'
+         WHEN ties>1 OR gap_s<=0 THEN 'Overlapping or tied'
+         WHEN prev_end is not null AND prev_end>lb THEN 'Prior activity'
+         WHEN gap_s<=600 AND (not nu or nt=nt2) THEN 'Ambiguous next attempt'
+         ELSE 'Eligible' END as status
+       FROM candidates c left join availability a on date_trunc('hour',lb)=a.hr
+                         left join availability b on date_trunc('hour',ub)=b.hr""")
+    q("""CREATE VIEW seq AS SELECT * FROM ordered_index WHERE clean and link='Linked'
+         and label='ANSWERED' and secs>=30 and ps is not null and p2 is not null""")
+    q("""CREATE TABLE eligible AS
+      SELECT period,ps,cell,cast(t0 as date) dy,hour(t0) as utc_h,hour(t0)//6 block6,secs,p2,
+         case when secs < 40 then floor(secs/5)*5 when secs < 60 then floor(secs/10)*10
+              when secs<120 then floor(secs/30)*30 when secs<300 then floor(secs/60)*60
+              when secs<600 then 300 else 600 end as band,
+         coalesce(gap_s,1e20) lag_s, total_dev,
+         row_number() over(partition by dev,period order by t0,cid) as seqno,
+         case when cell is null or nc is null then 'Unknown cell'
+              when nc=cell then 'Same cell' else 'Changed cell' end move,
+         case when not nclean or nd is null or nd<30 or nd>604800 or np is null then 'Unknown / short'
+              when np=1 then 'P2=1' else 'P2=0' end next_p2,
+         case when nl is null then 'IMS unknown' when nl='ANSWERED' then 'Answered'
+              else 'Other IMS' end next_ims
+      FROM seq WHERE status='Eligible'""")
+    return clock
+
+def rows(db,sql):
+    return db.execute(sql).fetchall()
+
+def matched(db, condition="seqno=1", extra=""):
+    # Standardize both arms to the distribution of P2=0 calls in supported strata.
+    db.execute(f"""CREATE OR REPLACE TEMP TABLE m AS
+       WITH counts AS (
+        SELECT period,ps,dy,block6,band{extra},
+          count(*) filter(where p2=0) n0, count(*) filter(where p2=1) n1,
+          sum((p2=0 and lag_s<=30)::int) a30,sum((p2=1 and lag_s<=30)::int) b30,
+          sum((p2=0 and lag_s<=120)::int) a120,sum((p2=1 and lag_s<=120)::int) b120,
+          sum((p2=0 and lag_s<=600)::int) a600,sum((p2=1 and lag_s<=600)::int) b600
+        FROM eligible WHERE {condition} GROUP BY ALL)
+       SELECT *, a120-b120*n0::double/n1 AS delta FROM counts WHERE n0>0 and n1>0""")
+
+def summary(db, cond, horizons=(120,), extra=""):
+    matched(db,cond,extra)
+    results=[]
+    for period in ("Early","Later"):
+        total = db.execute(f"SELECT count(*) FROM eligible WHERE period=? AND p2=0 AND {cond}",
+                           [period]).fetchone()[0]
+        w2 = db.execute("SELECT sum(n0::double*n0/n1) FROM m WHERE period=?",[period]).fetchone()[0]
+        for h in horizons:
+            groups = rows(db,f"""SELECT ps,sum(n0),sum(n1),sum(a{h}),sum(b{h}*n0::double/n1)
+                      FROM m WHERE period='{period}' GROUP BY ps ORDER BY ps""")
+            n, k, y, baseline = (sum(r[j] for r in groups) for j in (1,2,3,4))
+            lo=hi=diff=lower=upper=None
+            if n:
+                diff = (y-baseline)*1000/n
+                if len(groups)>1:
+                    leave=[(y-baseline-(a-b))*1000/(n-num) for _,num,_,a,b in groups]
+                    lo,hi=min(leave),max(leave)
+                if len(groups)>=30 and cond!="true":
+                    # Cluster linearization using PSAP as the independent sampling unit.
+                    var=sum(((a-b)*1000-diff*num)**2 for _,num,_,a,b in groups)
+                    se=sqrt(var*len(groups)/(len(groups)-1))/n
+                    if se>0:
+                        lower,upper=diff-1.96*se,diff+1.96*se
+            results.append(dict(period=period,h=h,total=total,n=n,k=k,y=y,baseline=baseline,
+                         ess=round(n*n/w2,1) if w2 else None,diff=diff,lo=lo,hi=hi,lower=lower,upper=upper,groups=len(groups)))
+    return results
+
+def inspect(db):
+    base=summary(db,"seqno=1",(30,120,600))
+    cases=rows(db,"""SELECT period,ps,sum(n0),sum(n1),count(distinct dy),sum(a120),
+             sum(b120*n0::double/n1),1000*sum(delta)/sum(n0)
+           FROM m GROUP BY period,ps HAVING sum(n0)>=10 AND count(distinct dy)>=2
+           QUALIFY row_number() over(partition by period order by sum(n0) desc,ps)<=8
+           ORDER BY period,3 desc,ps""")
+    transitions=rows(db,"""SELECT period,p2,move,next_ims,next_p2,count(*) n
+        FROM eligible JOIN m USING(period,ps,dy,block6,band)
+        WHERE seqno=1 AND lag_s<=120 GROUP BY ALL ORDER BY 1,2,3,4,5""")
+    # A few local examples, grouped by PSAP. Control totals include all P2=1
+    # episodes in the matching stratum, including controls that repeated.
+    traces=rows(db,"""WITH candidates AS (
+        SELECT period,dy,utc_h,ps,cell,round(secs,1) dur,round(lag_s,1) gap,
+          next_ims,next_p2,move,b120,n1,
+          row_number() over(partition by period,ps order by (secs>=60) desc,
+                    n1 desc,dy,utc_h,cell,secs,lag_s,next_ims,next_p2,move) pick
+        FROM eligible JOIN m USING(period,ps,dy,block6,band)
+        WHERE seqno=1 AND p2=0 AND lag_s<=120)
+        SELECT * EXCLUDE(pick) FROM candidates WHERE pick=1
+        QUALIFY row_number() over(partition by period order by (dur>=60) desc,n1 desc,ps)<=8
+        ORDER BY period,dy,utc_h,ps""")
+    tests=[]
+    for name,cond,extra in [
+        ("30\u201339 s","seqno=1 and secs<40",""),
+        ("40\u201359 s","seqno=1 and secs>=40 and secs<60",""),
+        ("60 s or longer","seqno=1 and secs>=60",""),
+        ("Narrow 5 s bands","seqno=1",",floor(secs/5) as fineband"),
+        ("Same setup cell","seqno=1 and cell is not null",",cell"),
+        ("Under 20 starts in period","seqno=1 and total_dev<20",""),
+        ("All eligible episodes","true","")]:
+        for r in summary(db,cond,extra=extra):
+            r["name"]=name
+            tests.append(r)
+    return base,tests,cases,transitions,traces
+
+def fmt(x):
+    if x is None: return "\u2014"
+    if isinstance(x,float): return f"{x:,.2f}"
+    if isinstance(x,int): return f"{x:,}"
+    return escape(str(x))
+
+def tbl(headers, records):
+    if not records: return '<p class="note">No rows meet these criteria.</p>'
+    cells=lambda tag,row:"<tr>"+"".join(f"<{tag}>{fmt(c)}</{tag}>" for c in row)+"</tr>"
+    return '<div class="wide"><table><thead>'+cells('th',headers)+'</thead><tbody>'+''.join(
+        cells("td",r) for r in records)+'</tbody></table></div>'
+
+STYLE="""<style>
+*{box-sizing:border-box}body{background:#f3f6f7;color:#192e43;font:16px/1.55 system-ui;margin:0}
+main{max-width:1200px;margin:auto;padding:3vw}h1,h2{line-height:1.15;letter-spacing:-.035em}
+h1{font-size:clamp(29px,4vw,48px);max-width:850px}section,details{border:1px solid #dbe3e8;
+background:white;margin:16px 0;padding:clamp(14px,2.1vw,28px);border-radius:10px}
+h2{font-size:23px;margin:0 0 12px}b,summary{color:#006b64;font-weight:700}summary{cursor:pointer}
+.wide{overflow-x:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;
+font-size:14px;white-space:nowrap}th,td{text-align:right;padding:10px;border-bottom:1px solid #e5edee}
+th{background:#eaf1f3}th:first-child,td:first-child{text-align:left}
+.note{background:#fff3db;padding:12px;border-left:3px solid #c97923}.bar{background:#087c72;
+display:inline-block;height:12px;margin-right:8px}.a{background:#b74b30}.small{font-size:14px;color:#536379}
+</style>"""
+
+def report(db, results, clock, args):
+    base,tests,cases,transitions,traces=results
+    primary=[r for r in base if r["h"]==120]
+    scale=max([1]+[max(r["y"],r["baseline"])*1000/r["n"] for r in primary if r["n"]])
+    def panel(r):
+        title=f'<h2>{r["period"]} period</h2>'
+        if not r["n"]:
+            return title+'<p class="note">No supported comparison. Review linkage, dates and overlap below.</p>'
+        s=title
+        for description,v,style in [("P2=0",r["y"],"a"),("P2=1 weighted",r["baseline"],"")]:
+            rate=1000*v/r["n"]
+            s+=f'<div>{description} \xb7 {rate:.2f} per 1,000</div><span class="bar {style}" style="width:{rate/scale*90:.2f}%"></span>'
+        return s+f'<p><b>{r["diff"]:+.2f} per 1,000</b> matched difference across {r["groups"]:,} PSAPs.</p>'
+    def line(r):
+        n=r["n"]
+        interval=lambda a,b: "\u2014" if a is None else f"{a:+.1f} to {b:+.1f}"
+        return (r.get("name",str(r["h"])+" s"),r["period"],f'{n:,} / {r["total"]:,}',
+                f'{n/r["total"]:.1%}' if r["total"] else "\u2014",r["k"],r["ess"],r["groups"],
+                r["y"] if n else None,1000*r["y"]/n if n else None,
+                1000*r["baseline"]/n if n else None,r["diff"],interval(r["lower"],r["upper"]),
+                interval(r["lo"],r["hi"]))
+    cols=["Window or test","Period","Matched / all P2=0","Support","P2=1 calls","Effective controls","PSAPs",
+          "Repeats P2=0","Rate 0","Rate 1 weighted","\u0394 / 1k","Approx. 95%","Omit one PSAP"]
+    totals=rows(db,"""SELECT count(*),count(*) filter(where t0 is null),
+             count(*) filter(where dev is null),count(*) filter(where not uniq),
+             count(*) filter(where in_scope),count(*) filter(where in_scope and t1 is null)
+             FROM g""")[0]
+    missing=rows(db,"SELECT count(*) from availability where n=0")[0][0]
+    links=rows(db,"""SELECT period,link,count(*),count(*) filter(where clean and secs>=30 and p2=0),
+                   count(*) filter(where clean and secs>=30 and p2=1)
+                   FROM events GROUP BY ALL ORDER BY 1,3 desc""")
+    gaps=rows(db,"""SELECT period,cell,count(*) n,count(*) filter(where link='Linked') k,
+                 count(*) filter(where link='No IMS ID') absent,
+                 count(*) filter(where link='Time mismatch') bad_time,
+                 count(*) filter(where device_check='Different') bad_dev
+              FROM events WHERE cell is not null AND clean GROUP BY ALL HAVING count(*)>=30
+              ORDER BY k/n,n desc,cell,period LIMIT 12""")
+    raw=rows(db,"""SELECT period,p2,count(*),count(*) filter(where lag_s<=120),
+               1000*avg((lag_s<=120)::int) FROM eligible WHERE seqno=1 GROUP BY ALL ORDER BY 1,2""")
+    statuses=rows(db,"SELECT period,status,count(*) FROM seq GROUP BY ALL ORDER BY 1,3 desc")
+    timing=(f"{escape(clock)} with a {args.ims_shift:+d} s offset and \xb1{MAX_SKEW} s tolerance."
+            if clock else "no available IMS timestamp. IMS outcomes remain unknown.")
+    warnings=[]
+    if not clock: warnings.append("No timestamp check on IMS.")
+    if missing: warnings.append(f"{missing} empty GMLC hours. Windows spanning those hours were excluded.")
+    if totals[1]: warnings.append(f"{totals[1]:,} unparsed GMLC starts. Check timestamp formats.")
+    if not raw: warnings.append("No eligible index calls. Check mappings and coverage before interpreting.")
+    linked=sum(r[2] for r in links if r[1]=="Linked")
+    overall=sum(r[2] for r in links)
+    cover=f"{linked:,} / {overall:,} ({linked/overall:.1%})" if overall else "No rows in scope"
+    mark='<p class="note">'+' '.join(warnings)+'</p>' if warnings else ''
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Repeat attempts after answered calls</title>{STYLE}<main>
+<b>E911 &nbsp; / &nbsp; RETROSPECTIVE STUDY</b><h1>Do devices call again more often after an answered call with P2=0?</h1>
+<p>Early runs from {escape(args.start)} to {escape(args.split)}. Later ends {escape(args.stop)}. End dates are exclusive, in UTC.
+Both periods are exploratory. Outcome is the next distinct observed GMLC start in (0, 120] seconds after the calculated end.</p>
+<p><b>{cover}</b> in-scope GMLC rows passed the linkage rules. Review device format and time mismatches in the <a href="#audit">linkage audit</a> before drawing conclusions.</p>{mark}
+<section>{panel(primary[0])}{panel(primary[1])}
+<p class="small">Both charts share a scale. The comparison only covers strata containing both P2 values. A repeat can have many explanations. It does not establish a failed voice call, a wrong destination or a cause.</p></section>
+<section><h2>Matched rates per 1,000 index calls</h2>
+<p>Each device contributes its first eligible episode per period. Compare the same PSAP, UTC date, six-hour block and duration band. The 120-second row is primary.</p>
+{tbl(cols,list(map(line,base)))}
+<p class="small">Support measures how many P2=0 calls have comparable controls. Rate 1 uses the P2=0 distribution of matched strata. Effective controls = (\u03a3 n0)\xb2 / \u03a3 (n0\xb2 / n1), a measure of how concentrated the weights are.
+Approximate intervals use PSAP clusters, conditional on the observed strata, with at least 30 PSAPs and positive variance.
+The last column shows the range after removing each PSAP in turn. Shared network or day effects can remain.</p></section>
+<section><h2>Does the gap survive stricter comparisons?</h2>{tbl(cols,list(map(line,tests)))}
+<p>Check the 60-second minimum and narrow bands first. A shift with poor support can also reflect a change in which calls were compared. The under-20 filter uses whole-period activity for sensitivity only.</p>
+<h3>Unmatched rates before balancing</h3>{tbl(["Period","P2","Index calls","Repeats","Per 1k"],raw)}</section>
+<section><h2>Examples of an immediate return after P2=0</h2>
+<p>Each row starts with an answered call. The gap is from its calculated end to the next observed GMLC attempt. The last columns count repeat attempts among all P2=1 controls in the same stratum.</p>
+{tbl(["Period","UTC day","Hour","PSAP","Setup ECGI","First call (s)","Gap (s)","Next IMS","Next P2","Cell change","Control repeats","Controls"],traces)}
+<p class="small">Selected only from cases with a repeat. One illustration per PSAP and up to eight per period, prioritizing calls lasting \u226560 s and more available controls. Do not estimate rates from this table. No device or call IDs are printed. Keep local site and time information restricted.</p></section>
+<section><h2>PSAPs with the most comparison data</h2>
+<p>Up to eight PSAPs per period ranked by matched P2=0 volume, requiring 10 such calls over at least two dates.
+The weighted baseline is the expected count at the P2=1 comparison rates.</p>
+{tbl(["Period","PSAP","P2=0","P2=1","Days","Repeats P2=0","Baseline count","\u0394 / 1k"],cases)}</section>
+<details><summary>What happened on the next attempt?</summary>
+<p>Raw repeat counts among matched calls only. Cell change uses full setup ECGI. The next attempt can have unknown IMS status or an unassessable P2 flag. These are separate outcomes.</p>
+{tbl(["Period","Index P2","Setup cell","Next IMS","Next P2","Repeats"],transitions)}</details>
+<details id="audit" open><summary>Linkage and episode audit</summary>
+<p>IMS clock rule uses {timing} Links require unique matching call IDs, acceptable timestamps and a classification. The two files can mask device keys independently. Different tokens are reported separately in Data checks.</p>
+{tbl(["GMLC rows","Bad start","Bad device","Bad or duplicate ID","In scope","In scope, bad end"],[totals])}
+<p>GMLC input counts above cover the full file. Linkage below covers in-window, in-scope rows before index selection. The P2 columns require clean calls of at least 30 seconds.</p>
+{tbl(["Period","Link status","All","P2=0","P2=1"],links)}
+<h3>Lowest linkage among cells with at least 30 clean rows</h3>
+{tbl(["Period","Full setup ECGI","Rows","Linked","ID absent","Time mismatch","Different tokens"],gaps)}
+<h3>Answered candidates after eligibility filters</h3>
+{tbl(["Period","Disposition","Rows"],statuses)}</details>
+<details><summary>Definitions and limitations</summary>
+<p>Inputs are {escape(GMLC)} and {escape(IMS)}. Device keys are trimmed and compared within each source. Blank keys, common placeholders and repeated-character keys are excluded.
+The GMLC timeline uses explicit non-test, non-simulation, known non-WiFi rows with usable device and start. It includes incomplete and IMS-unlinked attempts. IMS-only starts are outside this endpoint.</p>
+<p>Index calls additionally require completion, exception flag 0, usable PSAP, explicit P2_SUCCESS=0 or 1, duration \u226530 s and linked IMS Answered.
+End equals CALL_BEGIN_TIME_UTC plus CALL_DURATION_SEC. Verify this clock against actual release records.
+A 10-minute quiet period precedes the index. Missing prior end uses the prior start. Overlaps, ambiguous immediate repeats, tied starts and incomplete 600-second follow-up are excluded. Empty global hours are checked. Partial outages or source-specific gaps may remain.</p>
+<p>Band edges in seconds are 30, 35, 40, 50, 60, 90, 120, 180, 240, 300 and 600 with an open upper band. For each matched group, multiply the comparison repeat rate by its P2=0 count. Sum and divide by all matched P2=0 calls. Subtract this rate from the P2=0 repeat rate.
+The all-episodes check allows repeated devices, so its interval is omitted. Observation windows, fallback, positioning and actual communication outcomes must be interpreted separately.</p></details>
+</main></html>"""
+
+def self_test():
+    from datetime import timedelta
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as d:
+        folder=Path(d)
+        g,i=[],[]
+        origin=datetime(2026,11,11,12,15)
+        def add(n,p,offset=0,dur=60,linked=True,ps="X",complete="Y",shift=0):
+            dev=str(352444000000000+n)
+            cid="fake-id-"+str(len(g))
+            t=origin+timedelta(seconds=offset)
+            ts=t.strftime("%d-%b-%y %I.%M.%S.%f")+"000 "+t.strftime("%p UTC")
+            g.append([cid,ts,dur,p,"3104101234",ps,dev,complete,0,0,0,"4G only"])
+            if linked:
+                i.append([cid,"Answered",dev,(t+timedelta(seconds=shift)).isoformat()])
+        add(1,0)
+        add(1,1,180,linked=False,complete="N")   # 120 s after end, unmatched
+        add(2,1)
+        add(2,0,181,linked=False)                 # 121 s after end
+        add(3,0,ps="Unsupported")
+        add(4,0)
+        add(4,1,30,linked=False)                  # overlap
+        add(5,1)
+        i.append(i[-1].copy())                    # duplicate IMS
+        add(6,0)
+        g.append(g[-1].copy())                    # duplicate GMLC
+        add(7,1,ps="Other")
+        i[-1][2]="MASK|7_ab/l+"                # device conflict
+        add(8,1,shift=3600)
+        add(9,0,offset=86400)
+        add(10,1,offset=86400)
+        add(10,0,86400+90,linked=False)
+        add(11,1,offset=86400+11*3600+44*60)     # right boundary
+        add(12,1,offset=86400+11*3600+44*60+30)
+        add(13,0,offset=-120,linked=False)
+        add(13,1)
+        add(14,0)
+        add(14,1,60,linked=False)                 # zero gap
+        add(15,0)
+        add(15,1,80,linked=False)
+        g.append(g[-1].copy())                    # ambiguous next
+        add(16,"")
+        add(17,0)
+        g[-1][10]="1"                             # simulation
+        add(18,0,-3600,20,linked=False)           # present but too short
+        for path,head,body in [(GMLC,list(G_COLUMNS.values()),g),
+                               (IMS,list(I_COLUMNS.values())+["STARTTIMEHUMAN"],i)]:
+            with (folder/path).open("w",newline="",encoding="utf-8") as f:
+                w=csv.writer(f)
+                w.writerow(head)
+                w.writerows(body)
+        start,split,stop="2026-11-11","2026-11-12","2026-11-13"
+        args=SimpleNamespace(start=start,split=split,stop=stop,ims_shift=0)
+        with duckdb.connect() as db:
+            clock=stage(db,folder,start,split,stop,"auto",0)
+            assert db.execute("select stamp('2026-11-11T08:00:00-05:00')").fetchone()[0]==datetime(2026,11,11,13)
+            result=inspect(db)
+            r=result[0]
+            assert [x['diff'] for x in r]==[0.,1000.,0.,-1000.,-1000.,-1000.], r
+            assert r[1]['total']==2 and r[1]['n']==1 and r[1]['k']==1, r
+            assert len(result[4])==1 and result[4][0][6]==120 and result[4][0][-2:]==(0,1)
+            assert ("Early",0,"Same cell","IMS unknown","Unknown / short",1) in result[3]
+            links=dict(rows(db,"select link,count(*) from events group by link"))
+            assert links["Bad GMLC ID"]==4 and links["Time mismatch"]==1 and "Device mismatch" not in links
+            assert rows(db,"SELECT link FROM events WHERE device_check='Different'")==[('Linked',)]
+            status=dict(rows(db,"select status,count(*) from seq group by status"))
+            assert status['Window edge']==2 and status['Overlapping or tied']==2, status
+            assert status['Prior activity']==1 and status['Ambiguous next attempt']==1, status
+            output=report(db,result,clock,args)
+            assert "fake-id-" not in output and "3524440" not in output
+        with duckdb.connect() as db:
+            assert not stage(db,folder,start,split,stop,"",0)
+            assert rows(db,"SELECT count(*) FROM events WHERE link='Linked'")==[(0,)]
+            assert "No timestamp check" in report(db,inspect(db),"",args)
+    print("PASS - dates, Oracle timestamps, 30/120/600 s, overlap, quiet period, deduplication, "
+          "missing links, clock and device conflicts, matching, support and local HTML")
+
+# Strip formatting only. Never reconstruct an identifier from its component parts.
+# PL_RESULT_CODE is independent of ALLOCATES_RESULT_CODE and of the two P2 flags.
+PL_NUMBER = r"^[0-9]{1,4}(?:[.]0+)?$"
+PL_DECORATED = r"^[^0-9]*([0-9]{4})(?:[.]0+)?[^0-9]*$"
+# A signed value belongs to the code slot of a leg summary. The older export
+# can include context, a ! delimiter and a final !. Host validation is separate.
+LEG_DOTTED = (r"^(?:[^!]*!)?([^!]*?)[.]\s*([+-]?[0-9]{1,6})\s*[.]([^!]*)!?$")
+LEG_SEPARATORS = ('|', ';', ',')
+HOST_FORMAT = r"^[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)*[.]?(?::[0-9]{1,5})?$"
+PROBE_LIMIT = 20000
+
+def register_formats(db):
+    q=db.execute
+    q(f"""CREATE MACRO result_kind(v) AS CASE
+         WHEN v IS NULL THEN 'Empty'
+         WHEN regexp_matches(v,{quote(PL_NUMBER)}) THEN 'Numeric'
+         WHEN regexp_matches(v,{quote(PL_DECORATED)}) AND NOT regexp_matches(v,'^[-+]') THEN 'Labeled'
+         WHEN regexp_matches(v,'[0-9]+[^0-9]+[0-9]+') THEN 'Multiple numbers'
+         ELSE 'Unrecognized' END""")
+    q(f"""CREATE MACRO first_result(v) AS CASE result_kind(v)
+         WHEN 'Numeric' THEN try_cast(v AS INTEGER)
+         WHEN 'Labeled' THEN try_cast(regexp_extract(v,{quote(PL_DECORATED)},1) AS INTEGER) END""")
+    # Refuse IP addresses, numeric-only dotted strings and multiple coded legs
+    # in one field. A missing or masked host need not discard a valid code.
+    alternatives=[]
+    for sep in LEG_SEPARATORS:
+        d='['+sep+']'
+        pat=(r'^!?([^!'+sep+r']+)'+d+r'\s*([+-]?[0-9]{1,6})\s*'+d+r'([^!'+sep+r']*)!?$')
+        alternatives.append(f"WHEN regexp_matches(v,{quote(pat)}) THEN regexp_extract(v,{quote(pat)},['disp','code','host'])")
+    q(f"""CREATE MACRO leg_record(v) AS CASE
+         WHEN v IS NULL OR regexp_matches(v,'^!?[0-9]+([.][0-9]+){{2,}}(:[0-9]+)?!?$')
+           OR regexp_matches(v,'[.][+-]?[0-9]+[.]([+-]?[0-9]+[.]|.*[.][+-]?[0-9]+[.])') THEN NULL
+         WHEN regexp_matches(v,{quote(LEG_DOTTED)}) THEN regexp_extract(v,{quote(LEG_DOTTED)},['disp','code','host'])
+         {' '.join(alternatives)} END""")
+    q(f"""CREATE MACRO usable_host(v) AS CASE
+           WHEN regexp_matches(trim(v),{quote(HOST_FORMAT)})
+            AND length(trim(v))<=253 AND NOT regexp_matches(v,'[0-9]{{12,}}')
+            AND NOT regexp_matches(trim(v),'^[0-9]+$')
+            AND upper(trim(v)) NOT IN ('','-','NONE','UNKNOWN','NA','NAN','NULL','REDACTED','MASKED','UNAVAILABLE')
+           THEN upper(regexp_replace(trim(v),'[.]?(:[0-9]+)?$','')) END""")
+    q(r"""CREATE MACRO device(v) AS CASE
+        WHEN length(trim(v)) BETWEEN 2 AND 512
+          AND upper(trim(v)) NOT IN ('NA','N/A','N.A.','UNK','UNKNOWN','NONE','NULL','NAN',
+          'NOT AVAILABLE','NOT APPLICABLE','MISSING','INVALID','MASKED','ANONYMOUS','REDACTED',
+          'UNAVAILABLE','UNDEFINED','-1','NO IMEI','NO_IMEI','IMEI')
+          AND regexp_matches(v,'[A-Za-z0-9]') AND NOT regexp_matches(upper(v),'^[X*#? -]+$')
+          AND v<>repeat(left(v,1),length(v)) THEN v END""")
+    q("""CREATE MACRO good_id(v) AS CASE WHEN upper(v) NOT IN
+        ('','-','-1','?','NA','N/A','NAN','NULL','NONE','UNKNOWN','UNAVAILABLE','MASKED','REDACTED')
+        THEN v END""")
+
+def read_masters(db,folder,time_col):
+    db.execute("CREATE TABLE fields(source varchar, field_key varchar, column_name varchar, found boolean)")
+    read_source(db, folder / GMLC, G_COLUMNS)
+    clock=read_source(db,folder / IMS,I_COLUMNS,True,time_col)
+    register_formats(db)
+    return clock
+
+def format_profile(db):
+    """Match the production parser on a bounded sample. Never print source values."""
+    db.execute(f"""CREATE TEMP TABLE probe_g AS
+           SELECT psl_raw,dev FROM gr LIMIT {PROBE_LIMIT}""")
+    db.execute(f"""CREATE TEMP TABLE probe_i AS
+           SELECT p_leg,e_leg,s_leg,idev FROM ir LIMIT {PROBE_LIMIT}""")
+    db.execute(r"""CREATE MACRO masked_shape(v) AS
+           CASE WHEN v IS NULL THEN '(empty)'
+            ELSE left(regexp_replace(regexp_replace(regexp_replace(v,
+                '[0-9]','#','g'),'[A-Za-z]','A','g'),'[^#A !|,.:;/_+=()<>@*{}?-]','~','g'),96) END""")
+    audit,shapes=[],[]
+    available=dict(rows(db,"SELECT field_key,found FROM fields"))
+    for key in ['psl_raw','p_leg','e_leg','s_leg']:
+        field={**G_EXTRA,**I_EXTRA}[key]
+        if not available.get(key):
+            audit.append((field,'Absent',None,None,None,None))
+            continue
+        if key=='psl_raw':
+            detail="""SELECT psl_raw v,result_kind(psl_raw) kind,first_result(psl_raw) code,NULL::VARCHAR host FROM probe_g"""
+        else:
+            detail=f"""WITH x AS (SELECT {key} v,leg_record({key}) part FROM probe_i)
+                 SELECT v,case when v is null then 'Empty' when part.code is null then 'Unrecognized'
+                    when usable_host(part.host) is null then 'Code only' else 'Code and host' end kind,
+                    part.code code,usable_host(part.host) host FROM x"""
+        db.execute("CREATE OR REPLACE TEMP TABLE snippets AS "+detail)
+        n,k,a,h=rows(db,"SELECT count(*),count(v),count(code),count(host) FROM snippets")[0]
+        audit.append((field,'Present',n,k,fraction(a,k),fraction(h,k) if key!='psl_raw' else None))
+        shapes.extend(rows(db,f"""SELECT {quote(field)},kind,masked_shape(v) shape,count(*) n
+          FROM snippets WHERE v IS NOT NULL GROUP BY kind,shape QUALIFY
+          row_number() over(partition by kind order by count(*) desc,shape)<=4 ORDER BY 2,n desc,3"""))
+    devices=[]
+    for source,tab,field in [('GMLC','probe_g','dev'),('IMS','probe_i','idev')]:
+        n,k,a,u=rows(db,f"""SELECT count(*),count({field}),count(device({field})),
+            count(distinct device({field})) FROM {tab}""")[0]
+        devices.append((source,n,k,a,u))
+    for tab in ['snippets','probe_i','probe_g']:
+        db.execute("DROP TABLE IF EXISTS "+tab)
+    s=f"""<h2>Can the export fields be read?</h2><p>Up to {PROBE_LIMIT:,} records per file.
+       This quick sample checks formatting only. Counts in the study tabs use the full input.
+       A dash means the denominator or the field is unavailable.</p>"""
+    s+=tbl(['Source column','Header','Sample','Nonblank','Code / nonblank','Host / nonblank'],audit)
+    s+='<p>Only a plain numeric PL result or a single four-digit code in a label is accepted. A list of codes remains unresolved. Signed leg codes describe the export. Confirm their meaning and that hosts occupy the expected slot before interpreting paths.</p>'
+    s+='<h3>Masked examples by parse status</h3><p>Up to four common formats per status. A replaces a letter and # replaces a digit. Examples stop at 96 characters. If populated fields have no parsed codes, check these delimiters against the local export.</p>'
+    s+=tbl(['Column','Parse status','Masked format','Rows with this format'],shapes)
+    s+='<h3>Device keys within each source</h3>'+tbl(['Source','Sample','Nonblank','Usable','Distinct usable'],devices)
+    return s+'<p>Keys retain case and punctuation. Confirm they stay consistent across attempts within each file. Cross-file equality is diagnostic only. Neither raw keys nor call IDs appear here.</p>'
+
+def preflight(db,folder,time_col):
+    clock=read_masters(db,folder,time_col)
+    body=format_profile(db)
+    timing=(f"IMS time column selected for the full run is {escape(clock)}. This sample does not validate timestamps."
+            if clock else "No IMS clock selected. IMS outcomes cannot be linked until a verified clock is supplied.")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1"><title>E911 input check</title>
+      {STYLE}{REPORT_CSS}</head><body><main><header><div class="eyebrow">E911 / Input check</div>
+      <h1>Source formats</h1><p>{timing}</p></header><section>{body}</section></main></body></html>"""
+
+
+def build_episodes(db):
+    """Keep unanswered, incomplete and unlinked indexes in their own categories."""
+    q=db.execute
+    q("""CREATE TABLE episodes AS
+       SELECT o.gid,o.period,o.dev,o.t0,o.secs,o.ps,o.cell,o.clean,o.p2,o.total_dev,
+              o.link, classof(o.label) flow, o.gap_s,
+              coalesce(o.gap_s<=120,false) rpt120,coalesce(o.gap_s<=600,false) rpt600,
+              CASE WHEN o.gap_s<=600 THEN classof(o.nl) END after_flow,
+              CASE WHEN o.gap_s<=600 THEN o.ngid END nextid,
+              CASE WHEN o.nt2<=o.t1+interval '600 seconds' and o.third_valid
+                         and o.nt2 is distinct from o.nt3 and o.nt2>o.next_end
+                   THEN o.third_gid END thirdid,
+              g.fb,g.reason,g.def_route,g.lbr_fail,g.ps_mismatch,g.esrk_mismatch,g.site,g.sip_delay,
+              i.pc,i.ec,i.sbc,i.provider,i.pcode,i.ecode,i.scode,i.svc,i.term,i.legs,
+              case when o.secs<5 then '1 \xb7 <5 s' when o.secs<10 then '2 \xb7 5\u20139 s'
+                   when o.secs<30 then '3 \xb7 10\u201329 s' when o.secs<60 then '4 \xb7 30\u201359 s'
+                   else '5 \xb7 \u226560 s' end as duration_band
+       FROM ordered_index o JOIN g ON g.gid=o.gid
+       LEFT JOIN im i ON o.iid=i.iid AND o.link='Linked'
+       WHERE o.status='Eligible'""")
+    q("""CREATE TABLE returns AS
+       SELECT x.*,n.cell as next_cell,n.ps as next_ps,i2.ec as next_ec,i2.sbc as next_sbc,
+         n.fb next_fb, i2.provider next_provider, n.reason next_reason,
+         switchof(x.ps,n.ps) ps_change,switchof(x.cell,n.cell) cell_change,
+         switchof(x.pc,i2.pc) pc_change,switchof(x.ec,i2.ec) ec_change,
+         switchof(x.sbc,i2.sbc) sbc_change,switchof(x.provider,i2.provider) provider_change,
+         case when t.gid is not null then classof(t.label) end third_flow,
+         case when t.gid is not null then epoch(t.t0-n.t1) end gap_23,
+         case when t.ps is not null and n.ps is not null and x.ps is not null then t.ps=x.ps and n.ps<>x.ps end as ps_return,
+         case when i3.ec is not null and i2.ec is not null and x.ec is not null then i3.ec=x.ec and i2.ec<>x.ec end as ec_return
+       FROM (select * from episodes where rpt600) x
+       JOIN g n ON n.gid=x.nextid
+       JOIN events ne ON ne.gid=n.gid
+       LEFT JOIN im i2 ON ne.iid=i2.iid AND ne.link='Linked'
+       LEFT JOIN events t ON t.gid=x.thirdid
+       LEFT JOIN im i3 ON t.iid=i3.iid AND t.link='Linked'""")
+    if q("select count(*) from returns").fetchone()[0]!=q(
+              "select count(*) from episodes where rpt600").fetchone()[0]:
+        raise ValueError("One-to-one retry linkage failed")
+
+def rate(n,d):
+    return f"{n/d:.2%}" if d and n is not None else "\u2014"
+
+def fraction(n,d):
+    return f"{n:,}/{d:,} \xb7 {rate(n,d)}" if d and n is not None else "\u2014"
+
+def pctbars(dataset):
+    # All rates use the full 0\u2013100% width so different sections are comparable.
+    return ''.join(f'<div class="bc"><span>{fmt(label)}</span><div><i style="width:{100*n/d:.3f}%"></i></div>'
+              f'<b>{rate(n,d)}</b></div>' for label,n,d in dataset if d)
+
+def native_ims(db,clock,args):
+    s="""<section id="ims"><div class="eyebrow">01 / IMS master</div><h2>How much would a GMLC join miss?</h2>"""
+    if not clock:
+        return s+"""<p class="note">No IMS clock available. Set --ims-time to the verified start column for this screen. IMS outcomes remain unlinked. The independent GMLC analysis can still run.</p></section>"""
+    q=db.execute
+    # Use unique call IDs only. Keep records without reliable IDs in the ordering as blockers.
+    q(f"""CREATE TEMP TABLE native AS
+       WITH allrows AS (
+          SELECT im.iid,im.idev,im.ti,im.icell,im.svc,im.term,im.legs,classof(im.cls) flow,
+                coalesce(i.nr=1,false) u,
+                CASE WHEN im.ti < timestamp '{args.split}' THEN 'Early' ELSE 'Later' END period
+          FROM im LEFT JOIN i ON im.cid=i.cid
+          WHERE im.ti>=timestamp '{args.start}' AND im.ti<timestamp '{args.stop}'
+       ), ordered AS (
+          SELECT iid, lead(ti) over w nt,lead(ti,2) over w nt2,lag(ti) over w pt,
+                 lead(u) over w nu,lead(flow) over w nf
+          FROM allrows WHERE idev is not null
+          WINDOW w AS (PARTITION BY idev ORDER BY ti,iid)
+       ), seen AS (select distinct date_trunc('hour',ti) hr from allrows),
+       native_data AS (
+          SELECT a.*,o.nt,o.nf, e.link,
+           CASE WHEN a.idev is null or o.pt=a.ti or o.nt=a.ti or seen.hr is null
+                     OR a.ti+interval '600 seconds'>= CASE WHEN a.period='Early' THEN timestamp '{args.split}'
+                       ELSE timestamp '{args.stop}' END THEN NULL
+                WHEN epoch(o.nt-a.ti)<=600 and (not o.nu or o.nt=o.nt2) THEN NULL
+                ELSE coalesce(epoch(o.nt-a.ti)<=600,false) END as repeat10
+          FROM allrows a LEFT JOIN ordered o USING(iid)
+            LEFT JOIN (SELECT iid,link FROM events where uniq and iid is not null) e USING(iid)
+            LEFT JOIN seen ON seen.hr=date_trunc('hour',a.ti+interval '600 seconds')
+          WHERE a.u)
+       SELECT * FROM native_data""")
+    counts=rows(db,"""SELECT period,flow,count(*),count(*) filter(where link='Linked'),
+        count(*) filter(where link is null),count(repeat10),count(*) filter(where repeat10),
+        count(*) filter(where repeat10 and nf='Answered'),count(*) filter(where repeat10 and nf='RNA')
+        FROM native GROUP BY ALL ORDER BY 1,3 DESC""")
+    flow_rows=[(a,b,n,fraction(k,n),none,den,fraction(rep,den),an,rna)
+               for a,b,n,k,none,den,rep,an,rna in counts]
+    s+=f"""<p>IMS starts with unique call IDs, including rows without a GMLC link. The secondary repeat measure is <b>start to next start within 600 seconds</b> on the same device. Starts may overlap or include registration-only records such as REG_ONLY. This table counts IMS records. Use the Repeat calls tab for distinct GMLC attempts measured after the calculated call end.</p>"""
+    s+=tbl(["Period","IMS class","IMS starts","Strict links","No unique in-scope GMLC ID",
+        "Timing eligible","Another start","Next Answered","Next RNA"],flow_rows)
+    raw=rows(db,f"""SELECT count(*),count(*) filter(where ti is null),
+       count(*) filter(where ti>=timestamp '{args.start}' and ti<timestamp '{args.stop}') FROM im""")[0]
+    combos=rows(db,"""SELECT period,svc,term,legs,count(*) n,count(*) filter(where flow='RNA'),
+         count(*) filter(where flow='Blocked'),count(*) filter(where flow='Dropped'),
+         count(*) filter(where repeat10),count(repeat10) FROM native
+         WHERE coalesce(svc,term,legs) is not null GROUP BY period,svc,term,legs
+         QUALIFY row_number() over(partition by period order by count(*) desc,svc,term,legs)<=10
+         ORDER BY period,n desc,svc,term,legs""")
+    s+=f"""<p class="small">{raw[0]:,} IMS input rows \xb7 {raw[1]:,} missing or invalid starts \xb7 {raw[2]-sum(r[2] for r in counts):,} in-window rows excluded for missing or duplicate IDs. Missing devices, tied or ambiguous next starts, incomplete follow-up and missing end-of-window hours do not enter the repeat denominator. IMS-only rows may include traffic outside the GMLC filters.</p>
+    <details><summary>Service and leg combinations by volume</summary>"""
+    s+=tbl(["Period","Service","Term leg","CDR legs","Starts","RNA","Blocked","Dropped","Start repeat"],
+            [(a,b,c,d,n,rate(r,n),rate(k,n),rate(z,n),fraction(rep,den)) for a,b,c,d,n,r,k,z,rep,den in combos])
+    q("DROP TABLE native")
+    return s+"</details></section>"
+
+def retry_review(db):
+    data=rows(db,"""SELECT period,flow,count(*),count(distinct dev),
+          count(*) filter(where rpt120),count(*) filter(where rpt600),
+          count(*) filter(where rpt120 and after_flow='Answered'),
+          count(*) filter(where rpt120 and after_flow='RNA'),
+          count(*) filter(where rpt120 and after_flow='Unknown'),
+          count(*) filter(where thirdid is not null)
+          FROM episodes GROUP BY ALL ORDER BY 1,3 DESC""")
+    s="""<section id="retries"><div class="eyebrow">02 / Repeat attempts</div>
+    <h2>Who tries again, and what happens next?</h2>
+    <p>Each row starts after ten quiet minutes on a device. The primary repeat is the next GMLC attempt within 120 seconds after calculated release. An absent IMS link remains unknown.</p>"""
+    s+='<div class="panels">'
+    for period in ["Early","Later"]:
+        s+='<div><h3>'+period+' \xb7 repeat within 120 s</h3>'+pctbars(
+           [(r[1],r[4],r[2]) for r in data if r[0]==period])+'</div>'
+    s+='</div><p class="small">Both panels span 0\u2013100%. Next outcomes below partition the 120-second repeats. The last column covers confirmed chains in the full ten minutes.</p>'
+    s+=tbl(["Period","First IMS","Episodes","Devices","Repeat \u2264120 s","Repeat \u2264600 s",
+            "Next Answered","Next RNA","Next other","Next unknown","3+ attempts"],
+            [(p,f,n,dev,fraction(r,n),fraction(t,n),a,rna,r-a-rna-unk,unk,three)
+             for p,f,n,dev,r,t,a,rna,unk,three in data])
+    duration=rows(db,"""SELECT period,duration_band,count(*),count(distinct dev),
+          count(*) filter(where rpt120),count(*) filter(where rpt120 and after_flow='Answered'),
+          count(*) filter(where rpt120 and after_flow='RNA'),
+          count(*) filter(where rpt120 and after_flow='Unknown'),
+          count(*) filter(where total_dev<20),count(*) filter(where rpt120 and total_dev<20)
+          FROM episodes where flow='RNA' GROUP BY ALL ORDER BY 1,2""")
+    s+='<h3>Ring-no-answer by first call duration</h3>'
+    s+=tbl(["Period","GMLC duration","RNA","Devices","Repeats","Then answered","Still RNA",
+            "Unknown next IMS","Repeats excluding \u226520 starts"],
+           [(p,b,n,d,fraction(r,n),a,u,k,fraction(re,ne)) for p,b,n,d,r,a,u,k,ne,re in duration])
+    s+='<p class="small">The duration field covers the GMLC call record. Ring time is unavailable here. The sensitivity filter counts all in-scope starts per device in each period.</p>'
+    chain=rows(db,"""SELECT period,flow,after_flow,coalesce(third_flow,'No confirmed third') last_seen,
+          count(*) n,count(distinct dev),median(gap_s),median(gap_23)
+          FROM returns GROUP BY period,flow,after_flow,third_flow
+          QUALIFY row_number() over(partition by period,flow order by count(*) desc,after_flow,third_flow)<=5
+          ORDER BY period,flow,n desc,last_seen,after_flow""")
+    s+='<details><summary>Most frequent two- and three-attempt sequences</summary><p>Up to five patterns per starting class and period. Confirmed retries start after the previous end, within 600 seconds of the first end. An ambiguous third record stays unconfirmed.</p>'
+    s+=tbl(["Period","First","Second","Third","Episodes","Devices","Median gap 1\u21922 s","Median gap 2\u21923 s"],chain)
+    s+='</details>'
+    change_cols=[("PSAP","ps_change"),("Serving cell","cell_change"),("P-CSCF","pc_change"),
+                 ("E-CSCF","ec_change"),("SBC","sbc_change"),("ESInet provider","provider_change")]
+    records=[]
+    for name,column in change_cols:
+        result=rows(db,f"""SELECT period,{column},count(*),count(distinct dev),
+              count(*) filter(where after_flow='Answered'),count(*) filter(where after_flow='RNA'),
+              count(*) filter(where after_flow='Unknown')
+              FROM returns WHERE flow='RNA' and rpt120 GROUP BY ALL ORDER BY 1,2""")
+        if any(r[1]!='Unknown' for r in result):
+            records.extend([(p,name,c,n,d,fraction(a,n-u),r,u) for p,c,n,d,a,r,u in result])
+    s+='<h3>After RNA, does the next attempt get answered when the path changes?</h3>'
+    s+=tbl(["Period","Field","Next value","Retries \u2264120 s","Devices","Answered / known","RNA","Unknown outcome"],records)
+    s+='<p class="small">Each repeat appears once per measured field. Partial linkage can affect the comparison. Movement or different call handling can change the path, so a higher answer rate alone cannot establish the effect of rerouting.</p>'
+    loop=rows(db,"""SELECT period,count(*),count(*) filter(where ps_return),count(ps_return),count(*) filter(where ec_return),count(ec_return),
+            count(*) filter(where flow='RNA' and after_flow='RNA' and third_flow='Answered'),
+            count(*) filter(where flow='RNA' and after_flow='RNA' and third_flow='RNA')
+            FROM returns WHERE third_flow is not null GROUP BY ALL ORDER BY 1""")
+    s+='<h3>Does the third attempt return to an earlier destination?</h3>'
+    s+=tbl(["Period","Confirmed triples","PSAP A\u2192B\u2192A","E-CSCF A\u2192B\u2192A","RNA\u2192RNA\u2192Answered","RNA\u2192RNA\u2192RNA"],[(p,n,fraction(x,k),fraction(y,j),a,r) for p,n,x,k,y,j,a,r in loop])
+    s+='<p class="small">Each return fraction uses only triples with that field known on all three attempts. A dash means no complete triples. An A\u2192B\u2192A sequence spans distinct attempts. It cannot demonstrate a signaling loop inside a single call.</p>'
+    traces=rows(db,"""WITH z AS (
+           SELECT *,row_number() over(partition by period,flow,after_flow,third_flow
+              order by (cell_change='Same' and ps_change='Changed') desc,
+                       (third_flow is not null) desc,t0,dev) rk
+           FROM returns WHERE flow in ('RNA','Blocked','Dropped','Redirect') and rpt120)
+           SELECT period,strftime(t0,'%b %d %H:%M'),cell,flow,round(gap_s,1),after_flow,third_flow,
+             ps,next_ps,cell_change,ec_change,sbc_change,reason,next_reason
+           FROM z WHERE rk=1
+           QUALIFY row_number() over(partition by period,flow order by
+             (cell_change='Same' and ps_change='Changed') desc,(third_flow is not null) desc,t0,dev)<=3
+           ORDER BY period,flow,t0""")
+    s+='<details><summary>Review individual retry sequences</summary><p>Up to three examples per period and first class. Priority goes to same-cell PSAP changes and chains with a third attempt. Blank third outcomes mean no confirmed third.</p>'
+    s+=tbl(["Period","Start UTC","Cell","First","Gap s","Second","Third","PSAP 1","PSAP 2","Cell",
+           "E-CSCF","SBC","Fallback 1","Fallback 2"],traces)
+    return s+'</details>'+repeat_clusters(db)+'</section>'
+
+def destination_windows(db):
+    # A distinct device gets at most one eligible initial attempt per PSAP / fixed quarter hour.
+    data=rows(db,f"""WITH targets AS (
+       SELECT * FROM win_stats WHERE hits>={int(MIN_DEVICES)} OR blocked>={int(MIN_DEVICES)}
+                       OR dropped>={int(MIN_DEVICES)}
+       QUALIFY row_number() over(partition by period order by hits desc,
+               greatest(blocked,dropped) desc,n desc,bucket,ps)<=10
+       ), details AS (
+       SELECT t.period,t.ps,t.bucket,count(distinct r.cell) cells,count(distinct r.site) sites,
+              count(distinct r.ec) hosts, count(*) filter(where r.fb=1) fb,
+              count(*) filter(where r.fb is not null) nfb
+       FROM targets t JOIN win_first r USING(period,ps,bucket)
+       WHERE (flow='RNA' and rpt120) or flow in ('Blocked','Dropped')
+       GROUP BY ALL)
+       SELECT period,bucket,ps,n,rna,hits,recovered,next_rna,next_unknown,n0,y0,blocked,dropped,cells,sites,hosts,fb,nfb
+       FROM targets JOIN details USING(period,ps,bucket) ORDER BY period,hits desc,blocked desc,dropped desc,bucket,ps""")
+    s=f"""<section id="windows"><div class="eyebrow">05 / Shared call outcomes</div>
+       <h2>Which PSAP windows involve several devices?</h2>
+       <p>Fixed 15-minute UTC windows. At least {MIN_DEVICES} distinct devices must share one event type
+       (RNA with a 120-second repeat, Blocked or Dropped). Each device contributes its first qualifying attempt in a window.
+       The comparison uses other windows of the same PSAP, UTC hour of day and period.</p>"""
+    s+=tbl(["Period","Window UTC","PSAP","Devices","RNA","RNA + retry","Then answered","Then RNA","Next unknown",
+           "Other windows \xb7 RNA + retry","Blocked","Dropped","Cells","Sites","E-CSCFs","Fallback / known"],
+           [(p,t.strftime('%b %d %H:%M'),ps,n,r,fraction(h,n),a,ar,au,fraction(y,b),k,d,c or None,
+             site or None,ec or None,fraction(f,nf)) for p,t,ps,n,r,h,a,ar,au,b,y,k,d,c,site,ec,f,nf in data])
+    return s+"""<p class="small">Ten windows per period at most, ranked by RNA with repeat, then blocked or dropped count.
+    Cell, site, E-CSCF and fallback counts cover the three event types combined. Blank fields have no observed values.
+    Shared demand can also produce clusters. These are trace-review candidates.</p></section>"""
+
+def repeat_clusters(db):
+    """Count whole runs without requiring every start to have an IMS partner."""
+    # Form runs before excluding disputed starts. Otherwise dropping an ambiguous
+    # middle row can create an artificial sequence or split a longer run.
+    db.execute("""CREATE TEMP TABLE chains AS
+      WITH w AS (
+        SELECT period,dev,t0,t1,uniq,ps,cell,classof(label) flow,
+             lag(t0) over win prior_start,lag(t1) over win prior_end,lead(t0) over win next_start
+        FROM events WHERE dev is not null
+        WINDOW win AS (PARTITION BY dev,period ORDER BY t0,cid,gid)),
+      breaks AS (
+        SELECT *,sum(if(prior_start is null or epoch(t0-prior_start)>600,1,0)) over
+             (partition by dev,period order by t0 range unbounded preceding) grp
+        FROM w),
+      z AS (SELECT period,dev,grp,min(t0) begins,max(t0) ends,count(*) n,
+         count(*) filter(where flow='RNA') rna,count(*) filter(where flow='Answered') ans,
+         count(*) filter(where flow='Unknown') unk,count(distinct ps) np,count(distinct cell) nc,
+         arg_min(ps,t0) filter(where ps is not null) any_ps, count(ps) nps,
+         arg_min(flow,t0) first_flow,arg_max(flow,t0) last_flow,
+         bool_or(not uniq or t0=prior_start or t0=next_start) disputed,
+         count(*) filter(where epoch(t0-prior_start)<=600 and (prior_end is null or t0<=prior_end)) uncertain
+      FROM breaks GROUP BY period,dev,grp HAVING count(*)>=3)
+      SELECT * FROM z""")
+    summary=rows(db,"""SELECT period,case when n>=10 then '10+' when n>=5 then '5\u20139' else '3\u20134' end as size_band,
+         count(*),count(distinct dev),sum(n),count(*) filter(where rna>=2),
+         count(*) filter(where n=rna),count(*) filter(where rna>=2 and last_flow='Answered'),
+         count(*) filter(where np>1),count(*) filter(where nc>1),count(*) filter(where unk>0)
+         FROM chains WHERE disputed is false and uncertain=0 GROUP BY ALL ORDER BY 1,min(n)""")
+    excluded=rows(db,"""SELECT count(*) filter(where disputed),count(*) filter(where not disputed and uncertain>0)
+                            FROM chains""")[0]
+    s='<h3>Were there longer runs of unanswered calls?</h3>'
+    s+='<p>Start a new run after a gap of more than ten minutes between starts on the same device. Runs can span more than ten minutes in total. Split at the period boundary and include incomplete or IMS-unlinked starts. This view uses the full in-scope timeline before the quiet-period filter.</p>'
+    s+=tbl(["Period","Starts per run","Runs","Devices","Starts","\u22652 RNA","All RNA","\u22652 RNA, ended Answered","PSAP varied","Cell varied","Any unknown IMS"],summary)
+    s+=f'<p class="small">{excluded[0]:,} runs excluded for a tied start or disputed ID. {excluded[1]:,} more excluded for an overlapping start or unknown prior end. Gaps in the extract or the period boundary can shorten runs. The last observed label is not a verified final outcome.</p>'
+    example=rows(db,"""SELECT period,strftime(begins,'%b %d %H:%M'),round(epoch(ends-begins),1),
+          n,rna,ans,unk,first_flow,last_flow,if(nps=n and np=1,any_ps,NULL),np,nc
+          FROM chains WHERE not disputed AND uncertain=0 and rna>=2
+          QUALIFY row_number() over(partition by period order by rna desc,n desc,begins,dev)<=10
+          ORDER BY 1,rna desc,n desc,begins""")
+    db.execute("DROP TABLE chains")
+    s+='<details><summary>Longest runs with multiple RNA labels</summary>'
+    s+=tbl(["Period","Start UTC","Span s","Attempts","RNA","Answered","Unknown","First","Last","Single PSAP","PSAPs seen","Cells seen"],example)
+    return s+'</details>'
+
+def route_differences(db, key, strata):
+    # Compare known route flags within supported context. Condition only on earlier context,
+    # never on the eventual duration or later result. PSAP is descriptive if route affects PSAP.
+    return rows(db,f"""WITH z AS (
+         SELECT period,{strata},count(*) filter(where {key}=1) a,count(*) filter(where {key}=0) b,
+            count(*) filter(where {key}=1 and flow='RNA') r1,
+            count(*) filter(where {key}=0 and flow='RNA') r0,
+            count(*) filter(where {key}=1 and flow='Blocked') k1,
+            count(*) filter(where {key}=0 and flow='Blocked') k0,
+            count(*) filter(where {key}=1 and flow='Dropped') d1,
+            count(*) filter(where {key}=0 and flow='Dropped') d0,
+            count(*) filter(where {key}=1 and rpt120) y1,
+            count(*) filter(where {key}=0 and rpt120) y0
+         FROM episodes WHERE {key} is not null AND flow IN ('Answered','RNA','Blocked','Dropped','Redirect')
+           AND {'ps' if strata.startswith('ps') else 'cell'} is not null
+         GROUP BY ALL), g AS (
+         SELECT *, case when a>0 and b>0 then a else 0 end w FROM z)
+       SELECT period,sum(a),sum(w),sum(if(w>0,b,0)),sum(if(w>0,1,0)),
+            1000*sum(if(w>0,r1-r0*w::double/b,0))/nullif(sum(w),0),
+            1000*sum(if(w>0,k1-k0*w::double/b,0))/nullif(sum(w),0),
+            1000*sum(if(w>0,d1-d0*w::double/b,0))/nullif(sum(w),0),
+            1000*sum(if(w>0,y1-y0*w::double/b,0))/nullif(sum(w),0)
+       FROM g GROUP BY period ORDER BY period""")
+
+def route_review(db):
+    flags=[("Fallback","fb"),("Default route","def_route"),("LBR unsuccessful","lbr_fail"),
+           ("LBR PSAP difference","ps_mismatch"),("ESRK mismatch","esrk_mismatch")]
+    s="""<section id="routing"><div class="eyebrow">04 / GMLC routing</div>
+         <h2>Do routing flags coincide with worse outcomes?</h2>
+         <p>Compare outcomes among attempts with and without each flag. The denominator for each IMS class includes the five named outcomes. Repeat rates include all eligible episodes, even with unknown IMS classification.</p>"""
+    measures=[]
+    standardized=[]
+    for name,key in flags:
+        groups=rows(db,f"""SELECT period,{key},count(*),
+             count(*) filter(where flow in ('Answered','RNA','Blocked','Dropped','Redirect')),
+             count(*) filter(where flow='RNA'),count(*) filter(where flow='Blocked'),
+             count(*) filter(where flow='Dropped'),count(*) filter(where flow='Redirect'),
+             count(*) filter(where rpt120),count(*) filter(where flow='Answered')
+             FROM episodes WHERE {key} is not null GROUP BY ALL ORDER BY 1,2 desc""")
+        if not groups: continue
+        measures.extend([(name,p,"Yes" if k else "No",n,l,fraction(a,l),fraction(r,l),
+                          fraction(b,l),fraction(d,l),fraction(redirect,l),fraction(y,n))
+                         for p,k,n,l,r,b,d,redirect,y,a in groups])
+        for title,keys in [("PSAP \xb7 day \xb7 6 h","ps,t0::date as dy,hour(t0)//6 as part"),
+                            ("Cell \xb7 week","cell,date_trunc('week',t0) as wk")]:
+            for p,total,m,controls,strata,rr,bb,dd,yy in route_differences(db,key,keys):
+                standardized.append((name,p,title,fraction(m,total),controls,strata,rr,bb,dd,yy))
+    if not measures:
+        s+='<p class="note">No usable routing flags. Same-cell PSAP changes can still be reviewed below. Check G_EXTRA and the input audit.</p>'
+    else:
+        s+=tbl(["Flag","Period","Present","Episodes","Named IMS","Answered","RNA","Blocked","Dropped",
+                "Redirect","Repeat \u2264120 s"],measures)
+        s+='<h3>Extra events per 1,000 after balancing</h3><p>Each row subtracts the rate for flag absent from the rate for flag present. Positive numbers mean a higher observed rate with the flag. Compare the two ways of grouping calls.</p>'
+        s+=tbl(["Flag","Period","Matched on","Flagged with controls","Controls","Groups",
+                "\u0394 RNA","\u0394 blocked","\u0394 dropped","\u0394 repeat"],standardized)
+        s+='<p class="small">For these comparisons, all four outcomes use the same linked population with one of the five named classes. Within each group, weight both rates by flagged volume. Support is relative to flagged calls with a usable matching key. Groups lacking either flag value contribute no difference. The destination can itself depend on routing. These are descriptive checks.</p>'
+    reasons=rows(db,"""SELECT period,reason,count(*),count(distinct dev),
+         count(*) filter(where flow='Unknown'),count(*) filter(where rpt120),
+         count(*) filter(where p2=0 and secs>=60 and clean),
+         count(*) filter(where p2 is not null and secs>=60 and clean),
+         count(*) filter(where def_route=1),count(def_route)
+         FROM episodes GROUP BY ALL ORDER BY 1,3 desc""")
+    s+='<details><summary>WDLS categories, defaults and Phase 2</summary><p>Route categories use nonempty recorded text other than \u201cNo Fallback\u2026\u201d as fallback. Unknowns stay separate. Verify the export\u2019s category vocabulary. An unsuccessful LBR requires LBR_ATTEMPTED=1 and LBR_SUCCESS=0.</p>'
+    s+=tbl(["Period","Reason","Episodes","Devices","Unknown IMS","Repeat \u2264120 s",
+          "P2=0 at \u226560 s","Default route"],[(p,t,n,u,k,fraction(a,n),fraction(z,b),fraction(e,h))
+            for p,t,n,u,k,a,z,b,e,h in reasons])
+    s+='</details>'
+    same=rows(db,f"""WITH changes AS (
+          SELECT period,cell,ps,next_ps,count(*) n,count(distinct dev) d,
+              count(distinct t0::date) as days,count(*) filter(where fb=1) f,count(fb) k,
+              count(*) filter(where flow='RNA') r,count(*) filter(where after_flow='Answered') a,
+              count(*) filter(where after_flow='Unknown') u
+          FROM returns WHERE rpt120 AND ps_change='Changed' AND cell_change='Same'
+          GROUP BY ALL HAVING count(distinct dev)>={int(MIN_DEVICES)})
+          SELECT * FROM changes ORDER BY d desc,days desc,n desc,period,cell,ps,next_ps LIMIT 16""")
+    s+='<h3>Same setup cell, different PSAP on retry</h3>'
+    s+=tbl(["Period","Cell","PSAP 1","PSAP 2","Retries","Devices","Days","First fallback",
+            "First RNA","Next Answered / known","Unknown next IMS"],
+           [(p,c,a,b,n,d,h,fraction(f,k),r,fraction(x,n-u),u) for p,c,a,b,n,d,h,f,k,r,x,u in same])
+    s+=f"""<p class="small">At least {MIN_DEVICES} devices on the same ordered pair of destinations within a period.
+        A cell can cover multiple service areas. Validate caller location, effective boundary, destination, overflow and policy before classifying a misroute.</p>"""
+    changes=rows(db,"""SELECT period,reason,next_reason,count(*) n,count(distinct dev),
+                  count(*) filter(where after_flow='Answered'),count(*) filter(where after_flow='Unknown'),
+                  count(*) filter(where ps_change='Changed'),count(*) filter(where ps_change<>'Unknown')
+           FROM returns WHERE rpt120 and flow IN ('RNA','Blocked','Dropped','Redirect')
+              and fb is not null and next_fb is not null GROUP BY ALL ORDER BY 1,n desc,2,3""")
+    if changes:
+        s+='<details><summary>Did fallback persist on the retry?</summary><p>Initial RNA, Blocked, Dropped or Redirect, followed by a repeat within 120 seconds with routing categories on both calls.</p>'
+        s+=tbl(["Period","First","Next","Repeats","Devices","Next Answered / known","Next unknown","PSAP changed"],
+            [(p,t,v,n,d,fraction(a,n-u),u,fraction(c,k)) for p,t,v,n,d,a,u,c,k in changes])+'</details>'
+    return s+device_concentration(db)+'</section>'
+
+def device_concentration(db):
+    data=rows(db,"""WITH by_device AS (
+          SELECT e.period,e.cell,e.dev,count(*) n,count(*) filter(where e.label is not null) linked,
+             count(*) filter(where classof(e.label)='RNA') rna
+          FROM events e INNER JOIN g USING(gid)
+          WHERE e.uniq and e.cell is not null and g.fb=1
+          GROUP BY ALL),
+        ranked AS (SELECT *,row_number() over(partition by period,cell order by (dev is null),n desc,dev) k
+                   FROM by_device)
+        SELECT period,cell,sum(n) hits,count(dev),
+            sum(if(dev is not null,n,0)),sum(if(dev is not null and k<=2,n,0)),
+            sum(linked),sum(rna),sum(if(k>2 and dev is not null,rna,0)),
+            sum(if(k>2 and dev is not null,linked,0))
+        FROM ranked GROUP BY period,cell HAVING sum(n)>=5
+        QUALIFY row_number() over(partition by period order by sum(n) desc,cell)<=12
+        ORDER BY period,hits desc,cell""")
+    s='<details><summary>Do two devices account for most fallbacks on a cell?</summary><p>Count all in-scope fallback attempts with unique IDs before the quiet-period filter. Keep unknown devices in total volume. Identify the two busiest known devices per period and cell by fallback count. Show up to 12 cells per period with at least five fallbacks.</p>'
+    s+=tbl(["Period","Setup cell","Fallbacks","Devices","With device key","Top two / all","RNA / linked","RNA outside top two / linked"],
+          [(p,c,n,d,k,fraction(t,n) if d else None,fraction(r,l),fraction(y,m)) for p,c,n,d,k,t,l,r,y,m in data])
+    return s+'<p class="small">The last column also excludes missing device keys. A device key is not a unique person. This table can include multiple calls from one run.</p></details>'
+
+def sip_review(db):
+    s="""<section id="sip"><div class="eyebrow">03 / IMS signaling research</div>
+         <h2>Which signaling patterns precede another call?</h2>
+         <p>Compare the three recorded leg summaries in P-CSCF, E-CSCF and SBC order. The signed codes are source values. Their meaning depends on the export. These fields cannot reconstruct a full SIP message sequence.</p>"""
+    coverage=[]
+    for name,prefix,host in [('P-CSCF','p','pc'),('E-CSCF','e','ec'),('SBC','s','sbc')]:
+        n,seen,k,h,nh=rows(db,f"""SELECT count(*),count(*) filter(where {prefix}seen),
+                         count({prefix}code), count({host}),count(distinct {host}) FROM im""")[0]
+        coverage.append((name,n,seen,fraction(k,seen),h,nh))
+    s+=tbl(["Leg","IMS input rows","Populated","Parsed / populated","Usable host","Distinct hosts"],coverage)
+    s+='<p>Codes and hosts are measured separately. A blank host can coexist with a usable code. <a href="#formats">Check masked export formats</a>.</p>'
+    s+=sip_context(db)
+    if sum(r[2] for r in coverage)==0:
+        return s+'<p class="note">No leg data populated. Check the optional IMS fields in Data checks.</p></section>'
+    if not rows(db,"SELECT count(*) from episodes where coalesce(pcode,ecode,scode) is not null")[0][0]:
+        return s+'<p class="note">Code comparisons are unavailable. No eligible episode had a usable leg code. Check the masked samples, source column mapping and linkage counts. This leaves signaling behavior unresolved.</p></section>'
+    s+=sip_increment(db)
+    data=rows(db,"""WITH patterns AS (
+      SELECT period,flow,coalesce(pcode,'?')||' / '||coalesce(ecode,'?')||' / '||coalesce(scode,'?') AS sig,
+             count(*) n,count(distinct dev) d,count(*) filter(where rpt120) y,
+             count(*) filter(where rpt120 and after_flow='Answered') a,
+             count(*) filter(where rpt120 and after_flow='Unknown') u,
+             count(*) filter(where fb=1) f,count(fb) k
+        FROM episodes WHERE coalesce(pcode,ecode,scode) is not null GROUP BY ALL),
+       chosen AS (select flow,sig from patterns where period='Early'
+        QUALIFY row_number() over(partition by flow order by n desc,sig)<=3)
+       SELECT flow,sig,period,n,d,y,a,u,f,k FROM patterns JOIN chosen USING(flow,sig)
+       ORDER BY flow,sig,period""")
+    s+='<details open><summary>Most frequent code combinations within a call outcome</summary><p>Up to three combinations per class by earlier volume. Question marks mean missing or unparsed. Compare repeat rates within the same classification to avoid simply rediscovering the label.</p>'
+    s+=tbl(["Outcome","P / E / SBC","Period","Calls","Devices","Repeat \u2264120 s","Then Answered","Then unknown","Fallback / known"],
+        [(f,g,p,n,d,fraction(y,n),a,u,fraction(v,k)) for f,g,p,n,d,y,a,u,v,k in data])+'</details>'
+    paths=rows(db,"""WITH combos AS (
+      SELECT period,pc,ec,sbc,count(*) n,count(distinct dev) d,count(distinct ps) dest,
+             count(*) filter(where flow='RNA') r,count(*) filter(where flow='RNA' and rpt120) y,
+             count(*) filter(where flow='Blocked') b,count(*) filter(where flow='Dropped') z
+        FROM episodes WHERE pc is not null and ec is not null and sbc is not null
+        AND flow in ('Answered','RNA','Blocked','Dropped','Redirect') GROUP BY ALL),
+       chosen AS (select pc,ec,sbc from combos where period='Early' order by n desc,pc,ec,sbc limit 8)
+       SELECT pc,ec,sbc,period,n,d,dest,r,y,b,z FROM combos JOIN chosen USING(pc,ec,sbc)
+       ORDER BY pc,ec,sbc,period""")
+    s+='<details><summary>Which host combinations carry these calls?</summary><p>Eight most common complete host combinations by early volume. Differences can reflect geography, PSAP mix and caller mix.</p>'
+    s+=tbl(["P-CSCF","E-CSCF","SBC","Period","Calls","Devices","PSAPs","RNA","Repeat after RNA","Blocked","Dropped"],
+        [(pc,ec,sbc,p,n,d,k,rate(r,n),fraction(y,r),rate(b,n),rate(z,n)) for pc,ec,sbc,p,n,d,k,r,y,b,z in paths])+'</details>'
+    return s+'</section>'
+
+def sip_context(db):
+    s=''
+    groups=rows(db,"""SELECT period,svc,term,count(*) n,
+          count(*) filter(where flow='RNA') k,
+          count(*) filter(where flow='RNA' and rpt120) y,
+          count(*) filter(where flow='RNA' and rpt120 and after_flow='Answered') a,
+          count(*) filter(where flow='RNA' and rpt120 and after_flow='Unknown') u
+          FROM episodes WHERE flow in ('RNA','Answered','Blocked','Redirect','Dropped')
+              AND coalesce(svc,term) is not null
+          GROUP BY period,svc,term
+          QUALIFY row_number() OVER(partition by period order by count(*) desc,svc,term)<=10
+          ORDER BY period,n desc,svc,term""")
+    if groups:
+        s+='<details><summary>Service and terminating leg, independent of code parsing</summary><p>Up to ten combinations by linked episode volume per period. The retry window is 120 seconds after calculated release. Verify service categories locally.</p>'
+        s+=tbl(['Period','Service','Term leg','Named outcomes','RNA','Repeat / RNA','Next answered / known','Unknown next'],
+           [(p,v,t,n,k,fraction(y,k),fraction(a,y-u),u) for p,v,t,n,k,y,a,u in groups])+'</details>'
+    delay=rows(db,"""SELECT period,flow,count(*),median(sip_delay),quantile_cont(sip_delay,.95),
+          count(*) filter(where sip_delay>3),count(*) filter(where sip_delay>3 and rpt120),
+          count(*) filter(where sip_delay<=3 and rpt120)
+          FROM episodes WHERE sip_delay is not null GROUP BY ALL ORDER BY 1,2""")
+    if delay:
+        s+='<h3>Recorded signaling delay</h3><p>Validate the measurement endpoints and units in the mapping. Three seconds is an exploratory split.</p>'
+        s+=tbl(["Period","IMS class","Timed","Median s","95th pct s","Over 3 s","Repeat if >3 s","Repeat if \u22643 s"],
+             [(p,f,n,m,l,rate(h,n),fraction(y,h),fraction(k,n-h)) for p,f,n,m,l,h,y,k in delay])
+    return s
+
+
+def path_screen(db):
+    """Screen PSAP \xd7 E-CSCF combinations. Freeze selection using only the early period."""
+    q = db.execute
+    if not q("select count(*) from episodes where ps is not null and ec is not null and flow in ('Answered','RNA','Blocked','Dropped','Redirect')").fetchone()[0]:
+        return '''<section><div class="eyebrow">06 / Shared routes</div><h2>PSAP and E-CSCF comparison unavailable</h2>
+         <p class="note">No eligible initial call has a usable PSAP, E-CSCF host and named IMS outcome together. Review E-CSCF host coverage and masked examples under Data checks. Path performance cannot be assessed.</p></section>''' 
+    # A device can contribute at most once per period. Drop ties at first start.
+    # One row per pair and time block avoids joining individual calls to each other.
+    q("""CREATE OR REPLACE TEMP TABLE path_blocks AS
+       WITH firsts AS (
+          SELECT period, ps, ec, t0, flow='RNA' AND rpt120 AS hit, after_flow
+          FROM episodes
+          WHERE dev IS NOT NULL AND t0 IS NOT NULL AND ps IS NOT NULL
+            AND ec IS NOT NULL AND trim(ec::varchar)<>'' AND rpt120 IS NOT NULL
+            AND flow IN ('Answered','RNA','Blocked','Dropped','Redirect')
+          WINDOW w AS (PARTITION BY period, dev ORDER BY t0)
+          QUALIFY row_number() OVER w=1 AND lead(t0) OVER w IS DISTINCT FROM t0
+       )
+       SELECT period,ps,ec,t0::date AS dy,hour(t0)//6 AS block6,
+              count(*) AS n, count(*) FILTER (WHERE hit) AS y,
+              count(*) FILTER (WHERE hit AND after_flow='Answered') AS ans,
+              count(*) FILTER (WHERE hit AND coalesce(after_flow,'Unknown')='Unknown') AS unk
+       FROM firsts GROUP BY ALL""")
+    # Subtract this specific pair from each margin before calculating either reference.
+    q("""CREATE OR REPLACE TEMP TABLE path_stats AS
+       WITH margins AS (
+         SELECT *, sum(n) OVER p-n AS pn, sum(y) OVER p-y AS py,
+                   sum(n) OVER e-n AS en, sum(y) OVER e-y AS ey
+         FROM path_blocks
+         WINDOW p AS (PARTITION BY period,ps,dy,block6),
+                e AS (PARTITION BY period,ec,dy,block6)
+       ), eligible_blocks AS (
+         SELECT *,pn>=5 AND en>=5 AS ok FROM margins
+       ), byday AS (
+         SELECT period,ps,ec,dy,sum(n) AS all_n,
+           sum(IF(ok,n,0)) AS n0, sum(IF(ok,y,0)) AS y0,
+           sum(IF(ok,ans,0)) AS answered, sum(IF(ok,unk,0)) AS unknown_next,
+           sum(IF(ok,py::double*n/nullif(pn,0),0)) AS exp_p,
+           sum(IF(ok,ey::double*n/nullif(en,0),0)) AS exp_e,
+           sum(IF(ok,pn,0)) AS p_ctrl, sum(IF(ok,en,0)) AS e_ctrl
+         FROM eligible_blocks GROUP BY ALL
+       ), pooled AS (
+         SELECT period,ps,ec,sum(all_n) AS total,sum(n0) AS n,sum(y0) AS y,
+           sum(exp_p) AS bp, sum(exp_e) AS be, sum(p_ctrl) AS kp, sum(e_ctrl) AS ke,
+           sum(answered) AS ans, sum(unknown_next) AS unk,
+           count(*) FILTER (WHERE n0>0) AS days,
+           count(*) FILTER (WHERE y0>greatest(exp_p,exp_e)+1e-9) AS up_days
+         FROM byday GROUP BY ALL
+       )
+       SELECT *,y-greatest(bp,be) AS excess FROM pooled""")
+    q("DROP TABLE path_blocks")
+    early = "period='Early' AND n>=40 AND days>=3"
+    recur = "y>=5 AND up_days>=2 AND excess>1e-9"
+    audit = rows(db,f"""SELECT coalesce(sum(total),0),coalesce(sum(n),0),count(*),
+            count(*) FILTER (WHERE {early}), count(*) FILTER (WHERE {early} AND {recur})
+            FROM path_stats WHERE period='Early'""")[0]
+    counts = [fmt(v) for v in audit]
+    s = f"""<section><div class="eyebrow">06 / Shared routes</div><h2>Which PSAP and E-CSCF combinations stand out?</h2>
+<p>The event is an RNA classification followed by another observed start within 120 seconds of the call ending. Compare each pair against the same PSAP via other E-CSCFs and the same E-CSCF serving other PSAPs.</p>
+<p><b>Early screen</b> \xb7 {counts[0]} devices across {counts[2]} pairs. {counts[1]} devices had both comparisons. {counts[3]} pairs met the volume and day thresholds. <b>{counts[4]} showed recurring excess.</b></p>"""
+    if audit[-1]:
+        results = rows(db,f"""WITH shortlist AS (
+              SELECT ps,ec,row_number() OVER (ORDER BY excess DESC,n DESC,ps,ec) AS pos
+              FROM path_stats WHERE {early} AND {recur} ORDER BY pos LIMIT 6
+            )
+            SELECT pos,ps,ec,period,total,n,y,bp,be,kp,ke,ans,unk,days,up_days,excess
+            FROM shortlist JOIN path_stats USING (ps,ec)
+            ORDER BY pos,period""")
+        output, later = [], 0
+        for pos,ps,ec,period,total,n,y,bp,be,kp,ke,ans,unk,days,up,excess in results:
+            if period=='Early':
+                outcome = 'Selected'
+            elif n<20 or days<2:
+                outcome = 'Thin support'
+            elif excess>1e-9 and up>=2:
+                outcome = 'Repeated'
+                later += 1
+            else:
+                outcome = 'Did not repeat'
+            # Compare rates standardized to the pair's own mix of supported blocks.
+            rate = lambda v: f'{100*v/n:.2f}%' if n else '\u2014'
+            output.append((pos,ps,ec,period,outcome,f'{n:,} / {total:,}',f'{up} / {days}',
+                           y,rate(y),rate(bp),rate(be),f'{1000*excess/n:+.2f}' if n else '\u2014',
+                           kp,ke,ans,unk))
+        for pos,ps,ec in [(r[0],r[1],r[2]) for r in output if r[3]=='Early']:
+            if not any(r[0]==pos and r[3]=='Later' for r in output):
+                output.append((pos,ps,ec,'Later','No later data',*([None]*11)))
+        output.sort(key=lambda r:(r[0],r[3]))
+        s += f'<p><b>{later} of {len(output)//2} shortlisted pairs repeated in the later period.</b> The list and order use early data alone.</p>'
+        s += tbl(['Rank','PSAP','E-CSCF','Period','Result','Devices paired / all','Excess days / days',
+                  'Events','Pair rate','Same PSAP','Same E-CSCF','Smaller gap / 1k',
+                  'PSAP controls','E-CSCF controls','Next Answered','Next unknown'],output)
+    else:
+        s += '<p class="note">No early shortlist. Check E-CSCF coverage and whether PSAPs use multiple hosts. Sparse overlap can make the comparison impossible.</p>'
+    q("DROP TABLE path_stats")
+    return s+"""<details><summary>How to read the path screen</summary>
+<p>Each device contributes its first qualifying episode per period, excluding ties. Requires a PSAP, E-CSCF, observable follow-up and one of Answered, RNA, Blocked, Dropped or Redirect. The denominator includes all five classes. A repeat counts even when the next IMS outcome is unknown.</p>
+<p>In the same UTC date and six-hour block, each comparison needs at least five other devices after excluding the pair. Both reference rates use the pair\u2019s distribution of supported blocks. An excess day is above both weighted references that day. The smaller gap subtracts the higher reference rate from the pair rate. Next-outcome counts refer only to qualifying events.</p>
+<p>Early requires \u226540 supported devices over \u22653 days, \u22655 events, positive excess over both references overall and on \u22652 days. Rank up to six by observed events above the higher expected count. Later requires \u226520 supported devices, positive excess overall and on \u22652 days. These thresholds are exploratory. Devices can recur between periods. Geography, cell mix, shared incidents, classification and missing links can all influence the rates. A repeated pattern warrants trace review. It cannot identify a faulty host or PSAP.</p></details></section>"""
+
+def sip_increment(db):
+    """Post-call prediction. Only Early counts determine fitted probabilities."""
+    head='<h3>Do first-leg IMS codes help anticipate a repeat?</h3>'
+    def skip(reason):
+        return head+'<p class="note">'+reason+'</p>'
+    need=set("period dev t0 flow ps duration_band rpt120 pcode ecode scode".split())
+    if need-{r[0].lower() for r in rows(db,"DESCRIBE episodes")}:
+        return skip("Required episode or leg-code columns are unavailable.")
+    # The source parser returns signed numeric strings. Keep the signs and code order.
+    db.execute("""CREATE OR REPLACE TEMP TABLE sip_bins AS
+      WITH firsts AS (
+        SELECT period,flow,duration_band,ps,rpt120,
+          CASE WHEN nullif(trim(pcode::varchar),'') IS NOT NULL
+                 AND nullif(trim(ecode::varchar),'') IS NOT NULL
+                 AND nullif(trim(scode::varchar),'') IS NOT NULL
+               THEN concat(pcode,'/',ecode,'/',scode) END AS sig
+        FROM episodes WHERE dev IS NOT NULL AND t0 IS NOT NULL
+        WINDOW w AS (PARTITION BY period,dev ORDER BY t0)
+        QUALIFY row_number() OVER w=1 AND lead(t0) OVER w IS DISTINCT FROM t0)
+      SELECT period,flow,duration_band,ps,sig,count(*) AS n,sum(rpt120::int) AS y
+      FROM firsts WHERE flow IN ('Answered','RNA','Blocked','Dropped','Redirect')
+        AND duration_band IS NOT NULL AND ps IS NOT NULL AND rpt120 IS NOT NULL
+      GROUP BY ALL""")
+    try:
+        coverage=rows(db,"""SELECT period,sum(n),sum(IF(sig IS NULL,0,n))
+                             FROM sip_bins GROUP BY period ORDER BY period""")
+        info={p:(n,k) for p,n,k in coverage}
+        for period in ('Early','Later'):
+            if period not in info or not info[period][1]:
+                return skip(f"No usable {period} episodes with all three codes. Check linkage and leg parsing.")
+        # Fit a nested empirical prior. Back off to a parent estimate for unseen cells.
+        result=rows(db,"""WITH train AS (SELECT * FROM sip_bins WHERE period='Early'),
+          prior AS (SELECT (sum(y)+0.5)/(sum(n)+1) AS p0 FROM train),
+          fd AS (SELECT flow,duration_band,(sum(y)+20*p0)/(sum(n)+20) AS p1
+                 FROM train CROSS JOIN prior GROUP BY flow,duration_band,p0),
+          base AS (SELECT flow,duration_band,ps,(sum(y)+20*p1)/(sum(n)+20) AS p2,
+                          count(sig) AS signatures
+                   FROM train JOIN fd USING(flow,duration_band)
+                   GROUP BY flow,duration_band,ps,p1),
+          paired AS (
+            SELECT l.n,l.y,coalesce(p2,p1,p0) AS prob,
+                   coalesce(signatures>=2 AND t.n IS NOT NULL,false) AS usable,
+                   t.y AS hits,t.n AS seen
+            FROM (SELECT * FROM sip_bins WHERE period='Later') l CROSS JOIN prior
+            LEFT JOIN fd USING(flow,duration_band)
+            LEFT JOIN base USING(flow,duration_band,ps)
+            LEFT JOIN train t USING(flow,duration_band,ps,sig)),
+          probs AS (SELECT n,y,usable,greatest(1e-10,least(1-1e-10,prob)) AS a,
+                     greatest(1e-10,least(1-1e-10,
+                         IF(usable,(hits+20*prob)/(seen+20),prob))) AS b FROM paired)
+          SELECT usable,sum(n),sum(y),sum(-y*ln(a)-(n-y)*ln(1-a)),
+            sum(-y*ln(b)-(n-y)*ln(1-b)),sum(y*(1-a)^2+(n-y)*a^2),
+            sum(y*(1-b)^2+(n-y)*b^2) FROM probs GROUP BY usable""")
+    finally:
+        db.execute("DROP TABLE sip_bins")
+    k=next((r[1] for r in result if r[0]),0)
+    n=info['Later'][0]
+    out=head+f"""<p>Complete P-CSCF, E-CSCF and SBC code triplets covered
+    {fmt(info['Early'][1])} of {fmt(info['Early'][0])} Early episodes and
+    {fmt(info['Later'][1])} of {fmt(n)} Later episodes. The additional model had usable
+    triplet evidence for <b>{fmt(k)} of {fmt(n)} Later episodes ({k/n:.1%})</b>.</p>"""
+    if not k:
+        out+='<p class="note">No supported Later contrast. The model defaults to the baseline throughout.</p>'
+    else:
+        scores=[]
+        for label,rr in [('All Later',result),('Supported Later',[r for r in result if r[0]])]:
+            d,y,la,lb,ba,bb=(sum(col) for col in list(zip(*rr))[1:])
+            for metric,a,b in [('Log loss',la,lb),('Brier',ba,bb)]:
+                scores.append((label,d,y,metric,f'{a/d:.7f}',f'{b/d:.7f}',f'{(a-b)/d:+.7f}',
+                               f'{(a-b)/a:+.4%}' if a else None))
+        out+=tbl(['Evaluation','Devices','Repeats','Loss','Baseline','With codes','Gain','Relative gain'],scores)
+    return out+"""<p class="small">Target is another observed GMLC start within 120 seconds after the estimated end.
+    Use each device\u2019s first episode per period, excluding tied starts and requiring a PSAP, duration band
+    and one of the five named IMS outcomes. Fit on Early only. Smooth the flow \xd7 duration rate toward the
+    overall rate, then the PSAP-specific rate toward that group, each with 20 prior observations.
+    Smooth the full triplet toward this baseline only if seen in that exact group with at least two
+    different Early triplets. Otherwise keep the baseline. Positive gains mean lower loss on the same rows.
+    All Later is primary. These are retrospective post-call fields. Devices may recur across periods.</p>"""
+
+def mme_table(db,args):
+    """Keep the LSR denominator independent of completion, IMS linkage and repeat eligibility."""
+    db.execute(f"""CREATE TEMP TABLE mm_all AS
+       WITH base AS (SELECT gid,t0,cast(t0 as date) t0x,secs,cell,dev,fb,def_route,
+            node0 node,pool0 pool,first0 rc,lsr0 lsr,locate0 loc,
+            stamp(sent_raw) sent_at,stamp(response_raw) response_at,
+            upper(trim(alloc_raw)) seqtext
+          FROM g WHERE real_call AND uniq
+          AND t0>=timestamp '{args.start}' AND t0<timestamp '{args.stop}'),
+       timed AS (
+          SELECT *,round(epoch(response_at-sent_at),6) delta_s,
+             case when regexp_full_match(seqtext,'([0-9]{{1,6}}( *[,|;>/ -] *[0-9]{{1,6}})*|[[] *[0-9]{{1,6}}( *[,|;>/ -] *[0-9]{{1,6}})* *[]])')
+                  then regexp_extract_all(seqtext,'[0-9]+') end as codes
+          FROM base WHERE pool IS NOT NULL OR node IS NOT NULL)
+       SELECT b.* exclude(codes,seqtext),case when delta_s>=0 and isfinite(delta_s) then delta_s end delay_s,
+          case when seqtext is null then 'No sequence'
+               when codes is null then 'Unparsed'
+               when rc is null then 'First unknown'
+               when try_cast(codes[1] as integer)<>rc then 'First differs'
+               when list_contains(codes[2:],'2001') then 'Later 2001'
+               else 'No observed later 2001' end as follow_code,
+          classof(e.label) flow,ep.rpt120,ep.after_flow,
+          case when t0x>=date '{INC_FROM}' and t0x<date '{INC_UNTIL}' then 'Incident'
+               when t0x>=date '{BASE_FROM}' and t0x<date '{BASE_UNTIL}'
+                   and isodow(t0x) between 2 and 5 then 'Baseline'
+               when t0x>=date '{INC_UNTIL}' and t0x<date '{FOLLOW_UNTIL}' then 'Follow-up'
+               else 'Context' end as phase
+       FROM timed b LEFT JOIN events e ON e.gid=b.gid LEFT JOIN episodes ep ON ep.gid=b.gid""")
+
+def mme_chart(data,location=False):
+    """Only plot complete pool-days. Preserve gaps when data are unavailable."""
+    if not data or not any(n and k==n for _,_,n,_,k in data): return ''
+    first=min(t[1] for t in data)
+    xspan=max(1,(max(t[1] for t in data)-first).days)
+    mx=max([.01]+[100*y/n for _,d,n,y,k in data if n and k==n])
+    metric='P2_LOCATE = 0' if location else 'first result 3002'
+    svg=[f'<div class="wide"><svg role="img" aria-label="Daily {metric} rates for each pool" viewBox="0 0 900 226" style="width:100%;min-width:550px">']
+    for j in range(5):
+        y=184-j*40
+        svg.append(f'<path d="M77 {y} H870" stroke="#dee8ec"/><text x="65" y="{y+4}" text-anchor="end" font-size="13">{mx*j/4:.3f}%</text>')
+    for j in range(min(xspan+1,7) if any(t[1]!=first for t in data) else 1):
+        from datetime import timedelta
+        fday=round(xspan*j/min(xspan,6))
+        svg.append(f'<text x="{80+785*fday/xspan}" y="209" font-size="13" text-anchor="middle">{(first+timedelta(days=fday)):%b %d}</text>')
+    legend=[]
+    for idx,pool in enumerate(FOCUS):
+        if not any(name==pool and n and k==n for name,d,n,y,k in data): continue
+        color=['#08766b','#b44928','#315e95'][idx%3]
+        legend.append(f'<b style="color:{color}">\u25cf {escape(pool)}</b>')
+        prev=None
+        for name,d,n,y,k in data:
+            if name!=pool or not n or k!=n: continue
+            x=80+785*(d-first).days/xspan
+            py=184-160*100*y/n/mx
+            if prev and (d-prev[0]).days==1:
+                svg.append(f'<path d="M{prev[1]} {prev[2]} L{x} {py}" stroke="{color}" stroke-width="2.4"/>')
+            svg.append(f'<circle cx="{x}" cy="{py}" r="3.5" fill="{color}"><title>{escape(name)} \xb7 {d} \xb7 {y}/{n} \xb7 {rate(y,n)}</title></circle>')
+            prev=(d,x,py)
+    return ' &nbsp; '.join(legend)+''.join(svg)+'</svg></div>'
+
+def mme_review(db,args):
+    mme_table(db,args)
+    s="""<section id="mme"><div class="eyebrow">December investigation / MME pools</div>
+         <h2>Did positioning results change across pools and nodes?</h2>"""
+
+    n,node,pool,rc,tm,lsr,loc=rows(db,"""SELECT count(*),count(node),count(pool),count(rc),count(delay_s),
+             count(lsr),count(loc) FROM mm_all""")[0]
+    s+=tbl(["Named rows","Node","Pool","First result","Response time","LSR flag","P2_LOCATE"],[(n,node,pool,rc,tm,lsr,loc)])
+    instruction="""<details><summary>GMLC source fields and timing rules</summary>
+       <p>Pool and node use MME_POOL_NAME and MME_NAME. PL_RESULT_CODE supplies the first result for every December comparison. The TDR fields PSL_FIRST_NODE and PSL_FIRST_DIAM_RESULT are outside this calculation.</p>
+       <p>Response seconds equal PSL_FIRST_RESPONSE_TIME minus PSL_FIRST_SENT_TIME. Missing, unparseable or reversed timestamps lack a usable delay. The in-band window includes both 35.0 and 35.3 seconds.</p>
+       <p>Use the source flag USED_IN_LSR = 1 and explicit P2_LOCATE = 0 or 1. These counts follow the investigation filters and do not independently reconstruct a production KPI. The first-code denominator includes unknown results. A separate coverage column reports observed codes.</p></details>"""
+    if n:
+        names=rows(db,"""SELECT coalesce(pool,'Unmapped'),node,count(*) n,count(*) filter(where flow='Unknown'),
+            count(*) filter(where flow='RNA'),count(*) filter(where rpt120),count(rpt120),
+            count(*) filter(where fb=1),count(fb) FROM mm_all WHERE node is not null
+            GROUP BY ALL ORDER BY n desc,1,2 limit 15""")
+        s+='<details><summary>MME nodes by observed traffic across the entire window</summary><p>This table precedes the LSR and duration restrictions. Repeat coverage uses the separate episode eligibility rules.</p>'
+        s+=tbl(["Pool","Node","Calls","IMS unknown","RNA / linked","Repeat \u2264120 s","Fallback"],
+              [(p,t,k,u,fraction(r,k-u),fraction(y,j),fraction(f,z)) for p,t,k,u,r,y,j,f,z in names])+"</details>"
+    focus=','.join(map(quote,FOCUS))
+    if n and not rc:
+        s+='<p class="note">No usable PL_RESULT_CODE values among named rows. First-result rates and code-specific timing are unavailable. Check field coverage and format. P2_LOCATE and elapsed time can be measured separately.</p>'
+    missing=[name for name,k in [('MME_POOL_NAME',pool),('USED_IN_LSR',lsr),('P2_LOCATE',loc)] if not k]
+    if missing:
+        return s+'<p class="note">Missing or unusable fields include '+', '.join(missing)+'. Incident rates are unavailable. P2_SUCCESS cannot substitute for P2_LOCATE.</p>'+instruction+'</section>'
+    db.execute(f"""CREATE TEMP TABLE mm AS SELECT *,pool in ({focus}) focus,
+          case when rc=3002 then '3002' when rc=4225 then '4225' when rc=2001 then '2001'
+               when rc is null then 'Unknown first' else 'Other known' end as code_group
+          FROM mm_all WHERE lsr=1 and loc is not null and pool is not null AND secs>30 and isfinite(secs)""")
+    profile=rows(db,"""WITH r AS (
+        SELECT pool as cohort,'>30 s' dur,phase,rc,loc,delay_s FROM mm WHERE focus
+        UNION ALL SELECT 'Focus combined','>30 s',phase,rc,loc,delay_s FROM mm WHERE focus
+        UNION ALL SELECT if(focus,'Focus combined','Other pools'),'\u226560 s',phase,rc,loc,delay_s
+             FROM mm WHERE secs>=60)
+        SELECT cohort,dur,phase,count(*) n,count(rc),count(*) filter(where rc=3002),
+          count(*) filter(where rc=3002 and delay_s between 35 and 35.3),
+          count(*) filter(where rc=3002 and delay_s is not null),
+          count(*) filter(where loc=0),count(*) filter(where rc=4225),count(delay_s),
+          count(*) filter(where delay_s between 35 and 35.3)
+          FROM r WHERE phase<>'Context' GROUP BY cohort,dur,phase ORDER BY dur,cohort,
+             case phase when 'Baseline' then 1 when 'Incident' then 2 else 3 end""")
+    s+=f"""<p><b>Baseline</b> \xb7 Tuesday\u2013Friday from {BASE_FROM} to before {BASE_UNTIL}.
+         <b>Incident</b> \xb7 {INC_FROM} to before {INC_UNTIL}. Follow-up ends before {FOLLOW_UNTIL} UTC.
+         Focus pools are {escape(' and '.join(FOCUS))}. Counts require explicit non-test, non-simulation, unique master IDs, known P2_LOCATE and LSR inclusion, independent of IMS linkage.</p>"""
+    if not any(x[0]=='Focus combined' and x[2]=='Incident' for x in profile):
+        s+='<p class="note">No focus-pool incident cohort. Verify dates, names and coverage.</p>'
+    def compare(key,phase):
+        return next((r for r in profile if r[0]=='Focus combined' and r[1]==key and r[2]==phase),None)
+    a,b=compare('>30 s','Baseline'),compare('>30 s','Incident')
+    if a and b:
+        gap=100*(b[8]/b[3]-a[8]/a[3])
+        s+=f'<div class="highlight"><b>Missing P2 across eligible focus-pool calls, &gt;30 s</b><br>Baseline {fraction(a[8],a[3])}. Incident {fraction(b[8],b[3])}. The difference was {gap:+.2f} percentage points.</div>'
+    if rc and b and b[4]==0:
+        s+='<p class="note">The focus pools have no usable PL_RESULT_CODE values in the incident period. Code comparisons for that period are unavailable.</p>'
+    if any(0<row[4]<row[3] for row in profile):
+        s+='<p class="note">Some first results are unknown. Recorded codes divided by all eligible calls give lower bounds if parsed codes are correct. Changes in coverage can change the observed rates. A dash means there were no usable observations.</p>'
+    if a and b and a[5] and a[4]==a[3] and b[4]==b[3]:
+        s+=f"""<div class="highlight"><b>First 3002 per eligible call</b> was {a[5]:,}/{a[3]:,} earlier and {b[5]:,}/{b[3]:,} during the incident \xb7 <b>{b[5]*a[3]/b[3]/a[5]:.2f}\xd7</b> the earlier rate. Timed 3002 responses in 35.0\u201335.3 seconds \xb7 {fraction(b[6],b[7]) if b[7] else "no timed records"}.</div>"""
+    daily=rows(db,"""SELECT pool,t0x,count(*),count(*) filter(where rc=3002),count(rc),
+                count(*) filter(where loc=0)
+                FROM mm WHERE focus group by all order by pool,t0x""")
+    if daily:
+        show_location=any(k!=cnt for _,_,cnt,_,k,_ in daily)
+        if show_location:
+            s+='<h3>Daily missing P2 rate for calls over 30 seconds</h3>'
+            s+=mme_chart([(p,d,cnt,m,cnt) for p,d,cnt,_,_,m in daily],location=True)
+        first_chart=mme_chart([entry[:5] for entry in daily])
+        if first_chart:
+            if show_location: s+='<details><summary>Daily first 3002 rate on days with complete codes</summary>'
+            else: s+='<h3>Daily first 3002 rate for calls over 30 seconds</h3>'
+            s+=first_chart
+            if show_location: s+='<p>Each pool contributes only days with a usable PL_RESULT_CODE for every eligible call over 30 seconds.</p></details>'
+    s+='<h3>Location and response timing by pool</h3>'
+    s+=tbl(["Pool","Duration","Period","Eligible","Missing P2","Timed","35.0\u201335.3 s / all timed","First known"],
+          [(p,t,h,j,fraction(m,j),tm,fraction(band,tm),fraction(k,j)) for p,t,h,j,k,v,x,u,m,z,tm,band in profile])
+    s+='<p class="small">Missing P2 means an explicit P2_LOCATE value of 0. The timing column covers all usable response intervals, including records without a first result. It cannot identify a result code. Other pools use only the \u226560 s group in the current extract. Extract scope and cross-version deduplication can change counts.</p>'
+    if b:
+        node_loc=rows(db,"""SELECT pool,node,count(*) filter(where phase='Baseline') bn,
+            count(*) filter(where phase='Baseline' and loc=0) bm,
+            count(*) filter(where phase='Incident') dn,
+            count(*) filter(where phase='Incident' and loc=0) dm,
+            count(rc) filter(where phase='Incident') dk
+            FROM mm WHERE focus and node is not null and phase in ('Baseline','Incident')
+            GROUP BY pool,node HAVING dn>0 ORDER BY dn DESC,pool,node LIMIT 20""")
+        if node_loc:
+            s+='<details><summary>Missing P2 on the busiest nodes during the incident</summary><p>Up to 20 nodes by eligible incident volume over 30 seconds. The comparison uses all eligible calls regardless of first-code coverage. Traffic mix may differ by period.</p>'
+            s+=tbl(["Pool","Node","Baseline missing P2","Incident missing P2","Change in pp","Incident first known"],
+                  [(p,nd,fraction(bm,bn),fraction(dm,dn),100*(dm/dn-bm/bn) if bn else None,
+                    fraction(dk,dn)) for p,nd,bn,bm,dn,dm,dk in node_loc])+'</details>'
+    if any(row[4] for row in profile):
+        s+='<h3>Recorded first results by pool</h3>'
+        s+=tbl(["Pool","Duration","Period","First known","3002 / all","35.0\u201335.3 s / timed 3002","4225 / all"],
+              [(p,t,h,fraction(k,j),fraction(v,j) if k else None,fraction(x,u),fraction(z,j) if k else None)
+               for p,t,h,j,k,v,x,u,m,z,tm,band in profile])
+    if not ((a and a[4]) or (b and b[4])):
+        return s+mme_followup(db)+instruction+'</section>'
+    cross=rows(db,"""SELECT phase,code_group,count(*) n,count(*) filter(where loc=0),
+            count(*) filter(where fb=1),count(fb),count(*) filter(where flow='RNA'),
+            count(*) filter(where flow='Blocked'),count(*) filter(where flow='Dropped'),
+            count(*) filter(where flow in ('RNA','Blocked','Dropped','Answered','Redirect')),
+            count(*) filter(where rpt120),count(rpt120),count(distinct cell),count(distinct dev)
+         FROM mm WHERE focus and phase in ('Incident','Baseline') GROUP BY ALL ORDER BY phase,code_group""")
+    s+='<h3>Which outcomes accompanied each first result?</h3>'
+    s+=tbl(["Period","First code","Calls","Missing P2","Fallback","RNA","Blocked","Dropped","Repeat \u2264120 s","Cells","Devices"],
+       [(p,c,n,fraction(l,n),fraction(f,g),fraction(r,k),fraction(b,k),fraction(d,k),fraction(y,v),ce or None,de or None)
+         for p,c,n,l,f,g,r,b,d,k,y,v,ce,de in cross])
+    s+='<p class="small">The five named linked IMS classes form the voice-label denominator. Only eligible episodes enter the repeat denominator. First result, final P2, voice class and caller behavior are separate measurements.</p>'
+    timing=rows(db,"""SELECT phase,code_group,count(*) n,count(delay_s),
+          count(*) filter(where delay_s between 35 and 35.3),
+          count(*) filter(where delay_s>=34.7 and delay_s<35),
+          count(*) filter(where delay_s>35.3 and delay_s<=35.6),
+          median(delay_s),quantile_cont(delay_s,.95)
+          FROM mm WHERE focus and phase in ('Baseline','Incident') and rc is not null
+          GROUP BY ALL ORDER BY phase,code_group""")
+    s+='<details><summary>Does the 35-second timing pattern also appear for other results?</summary>'
+    s+=tbl(["Period","First code","Rows","Timed","35.0\u201335.3 s","[34.7, 35.0)","(35.3, 35.6]","Median s","P95 s"],
+             [(p,c,n,k,fraction(y,k),l if k else None,h if k else None,m,z) for p,c,n,k,y,l,h,m,z in timing])
+    s+='<p>Check rounding and the start of the response clock. A concentration alone cannot identify which timer or network element was involved.</p></details>'
+    if b and b[4]:
+        s+=mme_nodes(db)
+        if b[5]: s+=mme_paths(db)
+    return s+mme_followup(db)+instruction+'</section>'
+
+def mme_nodes(db):
+    """Cross-tabulate both directions, then compare within matched exposure groups."""
+    n,k,a,b,c,u,h,hu,sites,pairs=rows(db,"""SELECT count(*),count(rc),
+          count(*) filter(where rc=3002),count(*) filter(where loc=0),
+          count(*) filter(where rc=3002 and loc=0),count(*) filter(where rc is null),
+          count(*) filter(where loc=0 and rc<>3002),
+          count(*) filter(where loc=0 and rc is null),
+          count(distinct cell) filter(where rc=3002),
+          count(distinct (pool,cell)) filter(where rc=3002 and cell is not null)
+          FROM mm WHERE phase='Incident' and focus""")[0]
+    if not n or not k: return '<p class="note">No incident first codes available for focus-pool comparisons.</p>'
+    if not a:
+        return f'<p class="small">No 3002 among the {k:,} observed first results in {n:,} eligible incident calls. A code-specific comparison is unavailable.</p>'
+    s='<h3>How much of the missing P2 count overlaps with first 3002?</h3>'
+    s+=tbl(["First result \xb7 >30 s","Eligible","Missing P2","P2_LOCATE = 1","Share of all missing P2"],
+           [(key,count,fraction(m,count),count-m,rate(m,b)) for key,count,m in
+            [('3002',a,c),('Other recorded',k-a,h),('Unknown',u,hu),('All except recorded 3002',n-a,b-c)]])
+    s+='<p class="small">The last row combines other results and unknown first codes. '
+    s+=f'{sites:,} distinct known setup cells and {pairs:,} pool and cell combinations had a recorded 3002. ' if sites else 'Setup cells were unavailable for the observed 3002 calls. '
+    s+='This distribution cannot identify a failed node, a timer owner or delivery to a PSAP.</p>'
+    if k==a: return s+'<p class="small">There are no other observed incident results to use for comparison.</p>'
+    # Preserve all calls for location. Compare only observed endpoints for the other measures.
+    cmp=rows(db,"""WITH start AS (
+        SELECT pool,t0x,hour(t0)//6 block6, CASE WHEN secs<35 THEN 1 WHEN secs<40 THEN 2
+                    WHEN secs<60 THEN 3 WHEN secs<120 THEN 4 WHEN secs<300 THEN 5 ELSE 6 END band,
+             rc=3002 exposed,loc,fb,rpt120,flow
+        FROM mm WHERE phase='Incident' and focus and rc is not null),
+      expanded AS (SELECT pool,t0x,block6,band,exposed,m,y FROM start
+            CROSS JOIN LATERAL (VALUES ('Missing P2',loc=0),('Fallback',fb=1),
+              ('Ring no answer',case when flow in ('RNA','Answered','Blocked','Dropped','Redirect') then flow='RNA' end),
+              ('Repeat \u2264120 s',rpt120),('RNA with repeat',case when flow in ('RNA','Answered','Blocked','Dropped','Redirect')
+                   AND rpt120 is not null then flow='RNA' and rpt120 end)) t(m,y) WHERE y is not null),
+      bins AS (SELECT m,pool,t0x,block6,band,count(*) filter(where exposed) a,
+          count(*) filter(where exposed and y) ay,count(*) filter(where not exposed) b,
+          count(*) filter(where not exposed and y) byes FROM expanded GROUP BY ALL)
+      SELECT m,sum(a),sum(a) filter(where b>0),sum(ay) filter(where b>0),
+             sum(a*byes/b) filter(where a>0 and b>0),sum(b) filter(where a>0)
+          FROM bins GROUP BY m HAVING sum(a)>0 ORDER BY m""")
+    s+='<details open><summary>Within each pool, how do 3002 calls compare with other known first results?</summary>'
+    s+='<p>Match the same incident date, six-hour UTC block and duration range within each pool. Weight comparison rates by matched 3002 counts. Each outcome has its own denominator.</p>'
+    s+=tbl(["Outcome","3002 available","Matched 3002","Comparison calls","3002 rate","Weighted comparison","Gap in pp"],
+            [(m,x,y or 0,controls or 0,fraction(z,y),rate(w,y),100*(z-w)/y if y else None)
+             for m,x,y,z,w,controls in cmp])
+    s+='<p class="small">Duration cut points are 35, 40, 60, 120 and 300 seconds. The comparison excludes unknown codes. Conditioning on duration can select different types of calls. These are associations.</p></details>'
+    peers=rows(db,"""WITH d AS (
+        SELECT pool,node,phase,t0x,count(*) n,count(*) filter(where rc=3002) y,count(rc) k
+        FROM mm WHERE focus AND node is not null AND phase in ('Baseline','Incident')
+        GROUP BY ALL), daily AS (
+        SELECT *,sum(n) over w-n as pn,sum(y) over w-y as py,sum(k) over w-k as pk
+        FROM d WINDOW w AS (PARTITION BY pool,t0x)), ranked AS (
+        SELECT pool,node,sum(n) filter(where phase='Baseline') bn,sum(y) filter(where phase='Baseline') byes,
+          sum(k) filter(where phase='Baseline') bk,
+          sum(n) filter(where phase='Incident') dn,sum(y) filter(where phase='Incident') dy,
+          sum(k) filter(where phase='Incident') dk,
+          sum(n) filter(where phase='Incident' and pk=pn and pn>0 and k=n) paired,
+          sum(y) filter(where phase='Incident' and pk=pn and pn>0 and k=n) paired_y,
+          sum(n*py/nullif(pn,0)) filter(where phase='Incident' and pk=pn and pn>0 and k=n) weighted
+        FROM daily GROUP BY ALL)
+        SELECT pool,node,bn,byes,bk,dn,dy,dk,100*(dy/dn-byes/bn) delta,paired,paired_y,weighted
+        FROM ranked WHERE bn>=200 AND dn>=100 and bk=bn and dk=dn
+        ORDER BY delta DESC,pool,node LIMIT 20""")
+    s+='<details><summary>MME nodes compared with earlier weekdays and same-day peers</summary><p>Up to 20 nodes by change in recorded 3002 per eligible call. Minimum 200 baseline and 100 incident calls over 30 seconds with complete first-code coverage in both periods. Peer rates pool every other named node in the same pool on days with complete codes, weighted by the selected node\u2019s traffic on those days.</p>'
+    s+=tbl(["Pool","Node","Prior 3002","Incident 3002","\u0394 pp","Prior code coverage","Incident coverage",
+            "Node on paired days","Peers on paired days","Node \u2212 peers pp"],
+         [(p,node,fraction(y,bn),fraction(z,dn),change,rate(bk,bn),rate(dk,dn),fraction(yy,pn),
+           rate(w,pn),100*(yy-w)/pn if pn else None) for p,node,bn,y,bk,dn,z,dk,change,pn,yy,w in peers])
+    return s+'<p class="small">An observed node group is a comparison label. Check timing, code completeness, site mix and shared paths before drawing operational conclusions.</p></details>'
+
+def mme_followup(db):
+    timing=rows(db,"""SELECT phase,pool,if(rc=3002,'3002',if(rc is null,'Unknown','Other known')) code_group,
+         count(*) n,count(sent_at),count(response_at),
+         count(*) filter(where delta_s<0),count(delay_s),count(*) filter(where delay_s between 35 and 35.3)
+         FROM mm WHERE focus and phase in ('Baseline','Incident')
+         GROUP BY ALL ORDER BY 1,2,3""")
+    s='<details><summary>First-response clock and eligibility checks</summary>'
+    if timing:
+        s+=tbl(["Period","Pool","First code","Calls","Parsed sent","Parsed response","Negative interval","Timed","35.0\u201335.3 s / timed"],
+               [(p,m,c,n,se,re,neg if se and re else None,x,fraction(y,x)) for p,m,c,n,se,re,neg,x,y in timing])
+    scope=rows(db,"""SELECT pool,count(*),count(*) filter(where loc=0),count(*) filter(where loc is null),
+          count(*) filter(where loc=0 and lsr=1),count(*) filter(where loc=0 and lsr=0),
+          count(*) filter(where loc=0 and lsr is null),
+          count(*) filter(where loc=0 and lsr=1 and secs>=60)
+          FROM mm_all WHERE phase='Incident' and secs>30 and isfinite(secs)
+          and pool in ("""+','.join(map(quote,FOCUS))+") GROUP BY pool ORDER BY pool")
+    s+=tbl(["Pool","Incident >30 s","P2_LOCATE = 0","P2 unknown","Missing P2 included","Missing P2 excluded","Missing P2 unknown LSR","Included missing \u226560 s"],scope)
+    s+='<p class="small">This check starts before the LSR filter. Only explicitly included calls with a known location flag enter the primary tables.</p></details>'
+    seqs=rows(db,"""SELECT phase,rc,follow_code,count(*) n,count(*) filter(where loc=0),
+         count(*) filter(where fb=1),count(fb),count(*) filter(where rpt120),count(rpt120)
+         FROM mm WHERE focus and phase in ('Baseline','Incident') and rc in (3002,4225)
+         GROUP BY ALL ORDER BY 1,2,3""")
+    if not seqs: return s
+    if all(row[2]=='No sequence' for row in seqs):
+        return s+'<p class="small">No ALLOCATES_RESULT_CODE lists are available for these 3002 or 4225 calls. Later results are unknown.</p>'
+    s+='<details><summary>Did 2001 appear later after 3002 or 4225?</summary>'
+    s+='<p>Only ordered numeric lists in ALLOCATES_RESULT_CODE with an initial value matching PL_RESULT_CODE can support a later-index check. Missing, unparsed and disagreeing lists stay separate. A later 2001 by itself cannot establish delivery of location to the PSAP.</p>'
+    s+=tbl(["Period","First","Sequence evidence","Calls","Missing P2","Fallback","Repeat \u2264120 s"],
+       [(p,c,seq,n,fraction(y,n),fraction(f,k),fraction(r,l)) for p,c,seq,n,y,f,k,r,l in seqs])
+    return s+'</details>'
+
+def mme_paths(db):
+    """Contrast route footprint with positioning. Each column has its own coverage."""
+    db.execute("""CREATE TEMP TABLE footprint AS
+       SELECT m.pool,m.node,m.cell,m.gid,m.rc,m.loc,m.fb,m.flow,m.rpt120,
+         m.delay_s,e.ps,i.ec,i.sbc,i.provider
+       FROM mm m LEFT JOIN events e ON e.gid=m.gid
+         LEFT JOIN im i ON i.iid=e.iid and e.link='Linked'
+       WHERE m.focus and m.phase='Incident'""")
+    stats=rows(db,"""WITH bins AS (SELECT *,
+          CASE WHEN rc=3002 and delay_s between 35 and 35.3 THEN '3002 \xb7 in band'
+               WHEN rc=3002 and delay_s is null THEN '3002 \xb7 untimed'
+               WHEN rc=3002 THEN '3002 \xb7 outside band'
+               WHEN rc=4225 THEN '4225'
+               WHEN rc is null THEN 'Unknown first'
+               ELSE 'Other recorded' END cat FROM footprint)
+       SELECT pool,cat,count(*) n,count(*) filter(where loc=0),count(distinct node),
+        count(distinct cell),count(distinct ps),count(distinct ec),count(distinct sbc),
+        count(distinct provider),count(*) filter(where flow='Unknown'),
+        count(*) filter(where flow='RNA'),count(*) filter(where rpt120),count(rpt120)
+       FROM bins GROUP BY ALL ORDER BY pool,cat""")
+    s='<details><summary>Did the 35-second pattern span several IMS routes?</summary>'
+    s+='<p>For incident calls over 30 seconds, count distinct observed nodes, cells, PSAPs and linked hosts. The band is 35.0\u201335.3 seconds. Missing identifiers do not count as distinct values.</p>'
+    s+=tbl(["Pool","Group","Calls","Missing P2","MMEs","Cells","PSAPs","E-CSCFs","SBCs","Providers","Unknown IMS","RNA / linked","Repeat \u2264120 s"],
+            [(p,c,n,fraction(z,n),nodes or None,cells or None,ps or None,ec or None,sbc or None,pr or None,
+              u,fraction(r,n-u),fraction(y,k)) for p,c,n,z,nodes,cells,ps,ec,sbc,pr,u,r,y,k in stats])
+    by_route=rows(db,"""WITH z AS (
+         SELECT pool,ec,sbc,count(*) n,count(rc) k,count(*) filter(where rc=3002) hits,
+            count(*) filter(where rc=3002 and delay_s between 35 and 35.3) timed,
+            count(*) filter(where rc=3002 and delay_s is not null) t,
+            count(*) filter(where rc=3002 and loc=0) missing,
+            count(*) filter(where rc=3002 and flow='RNA') r,
+            count(*) filter(where rc=3002 and rpt120) y,count(rpt120) filter(where rc=3002) l,
+            count(distinct node) filter(where rc=3002) nodes,count(distinct ps) filter(where rc=3002) dest
+         FROM footprint WHERE ec is not null and sbc is not null GROUP BY ALL),
+       compare AS (SELECT *,sum(n) over w-n pn,sum(hits) over w-hits py,sum(k) over w-k pk
+        FROM z WINDOW w AS (PARTITION BY pool))
+       SELECT pool,ec,sbc,n,k,hits,timed,t,missing,r,y,l,nodes,dest,pn,py,pk
+        FROM compare WHERE hits>0
+        QUALIFY row_number() over(partition by pool order by hits desc,n desc,ec,sbc)<=8
+        ORDER BY 1,hits desc,n desc,ec,sbc""")
+    db.execute("DROP TABLE footprint")
+    if not by_route:
+        return s+'<p class="small">No recorded 3002 call has a usable linked E-CSCF and SBC pair. Route comparisons are unavailable.</p></details>'
+    s+='<h3>Linked E-CSCF and SBC pairs carrying first 3002</h3>'
+    s+=tbl(["Pool","E-CSCF","SBC","Code coverage","3002 / calls","Other pairs in pool","Other code coverage","In band / timed","Missing P2","RNA","Repeat \u2264120 s","MMEs","PSAPs"],
+       [(p,ec,sbc,rate(k,n),fraction(h,n),fraction(py,pn) if pk else None,rate(pk,pn),fraction(timed,t),
+          fraction(m,h),fraction(r,h),fraction(y,l),nodes or None,dest or None)
+        for p,ec,sbc,n,k,h,timed,t,m,r,y,l,nodes,dest,pn,py,pk in by_route])
+    return s+"""<p class="small">Up to eight complete host pairs per pool by first-3002 count. The comparison excludes the selected pair. Columns after the comparison describe only that pair\u2019s first-3002 calls. These are unadjusted counts. Call mix and incomplete linkage can affect the comparison. An IMS host associated with a call need not carry the positioning request.</p></details>"""
+def sync_windows(db):
+    """Screen every PSAP window before ranking. A device key may span destinations."""
+    minimum=max(3,int(MIN_DEVICES))
+    focus=','.join(map(quote,FOCUS)) or "NULL"
+    data=rows(db,f"""WITH hits AS (
+       SELECT a.*,b.n,b.rna,row_number() OVER (PARTITION BY period,bucket,ps ORDER BY gid) seq
+       FROM win_first a JOIN win_stats b USING(period,bucket,ps)
+       WHERE b.hits>={minimum} AND a.flow='RNA' AND a.rpt120
+       ), slots AS (
+       SELECT period,bucket,count(*) dest,sum(n) n,sum(rna) rna,
+              string_agg(ps,', ' ORDER BY ps) psaps
+       FROM hits WHERE seq=1 GROUP BY period,bucket HAVING count(*)>=2
+       ), providers AS (
+       SELECT period,bucket,provider,count(*) cases,count(distinct ps) sites
+       FROM hits WHERE provider IS NOT NULL GROUP BY period,bucket,provider
+       QUALIFY row_number() OVER (PARTITION BY period,bucket ORDER BY sites DESC,cases DESC,provider)=1
+       ), indexed AS (
+       SELECT h.*,g.pool0,g.first0,g.locate0,
+              g.pool0 IN ({focus}) AND g.lsr0=1 AND g.locate0 IS NOT NULL AND g.secs>30 AS eligible_mme,
+              round(epoch(stamp(g.response_raw)-stamp(g.sent_raw)),6) delay_s
+       FROM hits h JOIN slots USING(period,bucket) JOIN g USING(gid)
+       ), rollup AS (
+       SELECT period,bucket,count(*) pairs,count(distinct dev) devices,
+              count(*) FILTER(WHERE after_flow='Answered') ans,
+              count(*) FILTER(WHERE after_flow='RNA') again,
+              count(*) FILTER(WHERE after_flow='Unknown' OR after_flow IS NULL) unk,
+              count(fb) routing,count(*) FILTER(WHERE fb=1) fallbacks,count(provider) observed,
+              count(pool0) pools,count(*) FILTER(WHERE eligible_mme) focus_n,
+              count(first0) FILTER(WHERE eligible_mme) known_rc,
+              count(*) FILTER(WHERE eligible_mme AND first0=3002) code_n,
+              count(*) FILTER(WHERE eligible_mme AND first0=3002 AND delay_s>=0 AND isfinite(delay_s)) timed,
+              count(*) FILTER(WHERE eligible_mme AND first0=3002 AND delay_s BETWEEN 35 AND 35.3) in_band,
+              count(*) FILTER(WHERE eligible_mme AND locate0=0) loc0
+       FROM indexed GROUP BY period,bucket)
+       SELECT period,bucket,dest,n,rna,pairs,devices,ans,again,unk,psaps,
+              fallbacks,routing,provider,cases,sites,observed,pools,focus_n,known_rc,code_n,timed,in_band,loc0
+       FROM rollup JOIN slots USING(period,bucket) LEFT JOIN providers USING(period,bucket)
+       ORDER BY period,pairs DESC,devices DESC,bucket""")
+    s=f"""<section><h2>Did multiple PSAPs see retries at the same time?</h2>
+       <p>Each qualifying PSAP has at least {minimum} device keys with ring-no-answer (RNA)
+       followed by another attempt within 120 seconds of release. At least two PSAPs
+       must qualify in the same 15-minute UTC window. The scan covers all windows before ranking.</p>"""
+    if not data:
+        return s+'<p class="note">No qualifying overlap in the available linked episodes. Check IMS coverage before interpreting this result.</p></section>'
+    summary,route,position=[],[],[]
+    for p,t,d,n,r,k,v,a,b,u,ps,f,nf,pr,pv,sites,np,po,m,rc,c,tm,band,loc in data:
+        stamp=t.strftime('%Y-%m-%d %H:%M')
+        summary.append((p,stamp,d,n,r,k,v,a,b,k-a-b-u,u))
+        route.append((stamp,ps,fraction(f,nf),nf,pr,pv,np,sites))
+        position.append((stamp,k,po,m,loc if m else None,rc if m else None,c if rc else None,
+                         fraction(band,tm)))
+    s+=tbl(["Period","Window UTC","PSAPs","PSAP-device pairs","RNA","RNA + retry","Distinct retry devices",
+         "Next answered","Next RNA","Next other","Next unknown"],summary)
+    s+='''<p class="small">Each pair contributes its first eligible named IMS outcome in that window.
+       The distinct retry count removes duplicate device keys across destinations. The four next outcomes
+       count all RNA + retry pairs. An unknown outcome leaves the retry unresolved.</p>
+       <details><summary>Which destinations and ESInet providers overlap?</summary>
+       <p>Only initial calls in RNA + retry pairs enter these tables. The displayed provider covers
+       the most qualifying PSAPs, with ties broken by pair count and then name. Provider counts use
+       the initial call. A shared provider can reflect normal traffic.</p>'''
+    s+=tbl(["Window UTC","Qualifying PSAPs","Fallback / known","Routing known","Provider",
+            "Pairs on provider","Provider known","PSAPs on provider"],route)+'</details>'
+    s+=f'''<details><summary>Do the same initial calls show a positioning issue?</summary>
+       <p>Match each initial call to its own GMLC record. The focus subset requires a pool in
+       {escape(', '.join(FOCUS))}, duration over 30 seconds, USED_IN_LSR = 1 and known P2_LOCATE.
+       Result and location counts refer to those same focus calls. The timing fraction includes
+       only first 3002 results with a measurable PSL interval. A dash means the measure is unavailable.</p>'''
+    s+=tbl(["Window UTC","RNA + retry","Pool known","Focus eligible","P2_LOCATE = 0","First known",
+            "First 3002","35.0\u201335.3 s / timed 3002"],position)
+    return s+'''</details><p class="small">Check call traces, missing IMS records and shared demand
+       before attributing a cluster to a route, provider or location failure.</p></section>'''
+
+def psap_windows(db):
+    # Use one set of quarter-hour observations for the simultaneous, adjacent
+    # and single-window comparisons. No ranking is applied to the input.
+    db.execute("""CREATE OR REPLACE TEMP TABLE win_first AS
+       SELECT period,ps,dev,gid,time_bucket(interval '15 minutes',t0) bucket,
+              flow,rpt120,after_flow,provider,fb,site,cell,ec
+       FROM episodes WHERE ps IS NOT NULL AND dev IS NOT NULL
+            AND flow IN ('Answered','RNA','Blocked','Dropped','Redirect')
+       QUALIFY row_number() OVER (PARTITION BY period,ps,dev,time_bucket(interval '15 minutes',t0)
+                                    ORDER BY t0,gid)=1""")
+    db.execute("""CREATE OR REPLACE TEMP TABLE win_stats AS
+       WITH w AS (
+       SELECT period,ps,bucket,count(*) n,count(*) filter(where flow='RNA') rna,
+            count(*) filter(where flow='Blocked') blocked,
+            count(*) filter(where flow='Dropped') dropped,
+            count(*) filter(where flow='RNA' and rpt120) hits,
+            count(*) filter(where flow='RNA' and rpt120 and after_flow='Answered') recovered,
+            count(*) filter(where flow='RNA' and rpt120 and after_flow='RNA') next_rna,
+            count(*) filter(where flow='RNA' and rpt120 and after_flow='Unknown') next_unknown
+       FROM win_first GROUP BY ALL)
+       SELECT *,sum(n) over slot-n n0,sum(hits) over slot-hits y0
+       FROM w WINDOW slot AS (PARTITION BY period,ps,hour(bucket))""")
+    s=sync_windows(db)+adjacent_windows(db)+destination_windows(db)
+    db.execute("DROP TABLE win_first")
+    db.execute("DROP TABLE win_stats")
+    return s
+
+def adjacent_windows(db):
+    """When two consecutive quarters stand out, neither should be its own control."""
+    minimum=max(3,int(MIN_DEVICES))
+    data=rows(db,f"""SELECT a.period,a.ps,a.bucket,a.n,a.hits,b.n,b.hits,
+        a.n0-b.n as other_n,a.y0-b.hits as other_y,a.recovered+b.recovered as ans,
+        a.next_rna+b.next_rna as again,a.next_unknown+b.next_unknown as unk
+        FROM win_stats a JOIN win_stats b ON a.period=b.period AND a.ps=b.ps
+         AND b.bucket=a.bucket+INTERVAL '15 minutes' AND hour(a.bucket)=hour(b.bucket)
+        WHERE a.hits>={minimum} AND b.hits>={minimum}
+        ORDER BY a.period, a.hits+b.hits DESC,a.bucket,a.ps""")
+    s=f"""<section><h2>Did the same PSAP have consecutive clusters?</h2>
+      <p>Two adjacent quarters in the same UTC hour must each have at least {minimum} RNA events with a retry.
+      The comparison removes <b>both</b> quarters from the same PSAP, period and hour of day.
+      Each device contributes once per quarter and can recur. Consecutive pairs can overlap.</p>"""
+    s+=tbl(["Period","PSAP","Start UTC","First 15 min","Next 15 min","Both quarters","All other quarters",
+            "Next answered","Next RNA","Next other","Next unknown"],
+           [(p,ps,t.strftime('%b %d %H:%M'),fraction(y,n),fraction(z,m),fraction(y+z,n+m),
+              fraction(k,j),a,r,y+z-a-r-u,u) for p,ps,t,n,y,m,z,j,k,a,r,u in data])
+    return s+'<p class="small">The rates count RNA with a retry within 120 seconds among named initial outcomes. Other quarters can include the same date. Sparse comparison periods and selection by observed events can exaggerate differences.</p></section>'
+
+
+REPORT_CSS="""<style>
+body{background:#f3f6f7;color:#193348;font:15px/1.55 system-ui,sans-serif}
+main{max-width:1260px;padding:20px clamp(12px,3vw,36px) 32px}
+header{background:#0e2e3e;color:white;padding:25px clamp(18px,3vw,36px);border-radius:14px 14px 0 0;border-top:4px solid #009b88}
+header h1{margin:4px 0 12px;font-size:clamp(28px,3.1vw,40px)}
+.eyebrow{font-size:12px;color:#087769;font-weight:750;letter-spacing:.105em;text-transform:uppercase;margin-bottom:8px}
+header .eyebrow{color:#8de4d5}header p{color:#d8e7ed;margin:4px 0}
+nav{display:flex;gap:5px;flex-wrap:wrap;background:#fff;padding:11px;border-radius:0 0 10px 10px;border:1px solid #dae2e6}
+a{color:#08655f;text-decoration-thickness:1px;text-underline-offset:3px}
+nav a{padding:8px 12px;text-decoration:none;color:#284355;font-weight:650;font-size:14px;border-radius:6px}
+nav a:hover{background:#e9f4f3}nav a[aria-current]{color:white;background:#087569}
+h2{font-size:clamp(22px,2vw,27px);margin:5px 0 12px}h3{margin:24px 0 9px;line-height:1.25}p{max-width:98ch}
+.wide{scrollbar-color:#769595 #eef4f3;padding-bottom:4px;max-width:100%}
+.wide:focus{outline:2px solid #009885}
+table{font-size:13px} th,td{padding:9px 11px}th{background:#e7f1f2;color:#234656}
+tr:nth-child(even) td{background:#f7f9fa}tr:hover td{background:#edf7f5}
+.wide th:first-child,.wide td:first-child{position:sticky;left:0;background-color:#edf3f5}
+.wide td:first-child{background:#f3f7f8;font-weight:600}
+.highlight{background:#e7f5f2;padding:16px 19px;border-left:4px solid #088879;margin:16px 0}
+.panels,.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:14px 0}
+.panels>div{background:#f3f7f8;border-radius:9px;padding:18px}.panels h3{margin:0 0 10px}
+.bc{display:grid;grid-template-columns:90px 1fr 68px;gap:10px;align-items:center;font-size:14px;margin:8px 0}
+.bc>div{background:#dce9e9;height:11px;border-radius:3px}.bc i{display:block;background:#08786b;height:100%;border-radius:3px}
+.bc b{text-align:right;font-variant-numeric:tabular-nums}
+.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
+.metric{padding:15px 16px;border:1px solid #dbe6e9;border-radius:8px;line-height:1.35;color:#52667a;font-size:13px}
+.metric strong{display:block;color:#10374b;font-size:clamp(23px,2vw,29px);font-variant-numeric:tabular-nums;margin:6px 0;letter-spacing:-.025em}
+.metric span{font-weight:650;color:#245365}
+details{padding:15px 18px;border-radius:8px}details .wide{margin-top:14px}
+footer{font-size:13px;color:#506274;margin:16px 0}svg{fill:#294257}
+@media(max-width:850px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.panels{grid-template-columns:1fr}
+nav{gap:2px;padding:8px}nav a{font-size:13px;padding:7px 8px}.metric{padding:12px}.panels>div{padding:12px}}
+@media(max-width:510px){main{padding:9px}.metrics{gap:7px}details{padding:11px}.bc{grid-template-columns:78px 1fr 58px;gap:6px;font-size:13px}body{font-size:14px}.wide td:first-child,.wide th:first-child{position:static}.metric strong{font-size:21px}header{padding:18px}h2{letter-spacing:-.02em}}
+@media print{nav{display:none}article[hidden]{display:block!important}.wide{overflow:visible}table{white-space:normal;font-size:8pt}th,td{padding:3px;overflow-wrap:anywhere}section,details{border:0;padding:0}svg{min-width:0!important}tr{break-inside:avoid}}
+</style>"""
+
+REPORT_JS="""<script>
+const links=[...document.querySelectorAll('nav a')], panels=[...document.querySelectorAll('main>article')];
+function show(){
+ const requested=document.getElementById(location.hash.slice(1));
+ const panel=requested?.closest('article')||panels[0];
+ for(const el of panels) el.hidden=el!==panel;
+ for(const a of links){
+  if(a.hash==='#'+panel.id)a.setAttribute('aria-current','page');
+  else a.removeAttribute('aria-current');
+ }
+ if(requested?.tagName==='DETAILS')requested.open=true;
+ if(requested && requested!==panel) requested.scrollIntoView();
+ else window.scrollTo(0,0);
+}
+window.addEventListener('hashchange',show);
+document.querySelectorAll('.wide').forEach(n=>{n.tabIndex=0});
+window.addEventListener('beforeprint',()=>document.querySelectorAll('details:not([open])').forEach(n=>{n.dataset.auto='1';n.open=true}));
+window.addEventListener('afterprint',()=>document.querySelectorAll('details[data-auto]').forEach(n=>{n.open=false;delete n.dataset.auto}));
+show();
+</script>"""
+
+def overview(db,studies):
+    data=rows(db,"""SELECT count(*),count(*) filter(where flow='RNA'),
+         count(*) filter(where flow='RNA' and rpt120),
+         count(*) filter(where flow='RNA' and rpt120 and after_flow='Answered'),
+         count(*) filter(where flow='RNA' and rpt120 and after_flow='Unknown'),
+         count(*) filter(where flow='RNA' and rpt120 and after_flow='RNA'),
+         count(*) filter(where flow='RNA' and rpt120 and thirdid is not null)
+         FROM episodes""")[0]
+    n,r,rep,ans,unk,again,three=data
+    s='<section><div class="eyebrow">All eligible episodes \xb7 both periods</div><h2>What happened after ring no answer?</h2>'
+    cards=[("First RNA",fmt(r),f"of {n:,} eligible episodes"),
+           ("Another attempt",rate(rep,r),f"{rep:,} within 120 seconds"),
+           ("Next answered",rate(ans,rep-unk),f"{ans:,} of {rep-unk:,} classified retries"),
+           ("Next RNA",rate(again,rep-unk),f"{again:,} of {rep-unk:,} classified retries")]
+    s+='<div class="metrics">'+''.join(f'<div class="metric"><span>{a}</span><strong>{b}</strong>{c}</div>' for a,b,c in cards)+'</div>'
+    if not r: s+='<p class="note">No linked RNA episodes. Verify the IMS labels and linkage audit before interpreting the counts.</p>'
+    else:
+        s+=f'<p>Of {rep:,} observed repeats after RNA, {unk:,} lacked a linked IMS outcome. In {three:,} cases a third attempt began within ten minutes of the first call ending.</p>'
+    if "mme" in studies and rows(db,"select count(*) from information_schema.tables where table_name='mm'")[0][0]:
+        q=rows(db,"""SELECT count(*),count(rc),count(*) filter(where rc=3002),
+           count(*) filter(where loc=0),count(*) filter(where loc=0 and rc=3002),
+           count(*) filter(where rc=3002 and delay_s is not null),
+           count(*) filter(where rc=3002 and delay_s between 35 and 35.3)
+           FROM mm WHERE focus and phase='Incident'""")[0]
+        total,known,x,y,z,k,t=q
+        if total:
+            s+=f'<div class="highlight"><b>MME focus pools \xb7 incident \xb7 &gt;30 seconds</b><br>P2_LOCATE was zero on {fraction(y,total)} eligible calls. First-result coverage was {fraction(known,total)}. '
+            if known:
+                s+=f'First 3002 appeared in {x:,} of {known:,} calls with a readable result. '
+                if x and y:
+                    s+=f'Of those {x:,}, {z:,} had P2_LOCATE=0 ({rate(z,x)}). '
+                if k:
+                    s+=f'{t:,} of {k:,} timed 3002 responses fell in the 35.0\u201335.3 s band. '
+            else:
+                s+='First-result comparisons are unavailable. '
+            s+='<a href="#mme">Compare pools and outcomes</a></div>'
+    patterns=rows(db,"""SELECT flow,count(*) n,count(*) filter(where rpt120),count(*) filter(where rpt600),
+        count(*) filter(where rpt120 and after_flow='Answered'),count(*) filter(where rpt120 and after_flow='Unknown')
+        FROM episodes GROUP BY flow ORDER BY n DESC,flow""")
+    s+='<h3>Repeat rates by first IMS classification</h3>'
+    s+=tbl(["First IMS label","Episodes","Repeat \u2264120 s","Repeat \u2264600 s","Next answered \u2264120 s","Unknown next \u2264120 s"],
+       [(f,k,fraction(a,k),fraction(b,k),ans,u) for f,k,a,b,ans,u in patterns])
+    s+='<p class="small">A repeat is a distinct observed call on the same device after the estimated end. These records cannot establish caller intent, why a call ended, whether a PSAP received location, or who was responsible. A dash means unavailable. GMLC and IMS coverage can differ.</p></section>'
+    return s
+
+def checks(db,clock,args):
+    s='<section id="audit"><div class="eyebrow">Quality controls</div><h2>Check identity, clocks and available fields</h2>'
+    if clock: s+=f'<p>IMS time uses {escape(clock)}, shifted by {args.ims_shift:+d} seconds. Tolerance is \xb1{MAX_SKEW} seconds. Verify that both clocks refer to the same event in UTC.</p>'
+    else: s+='<p class="note">No verified IMS clock. IMS outcomes remain unlinked. Set --ims-time to a verified UTC start column.</p>'
+    s+='<p>Full GMLC input, including records outside the selected dates</p>'
+    s+=tbl(["Rows","Bad start","Missing / invalid device","Bad or duplicate ID","In scope","In scope, bad end"],rows(db,"""SELECT count(*),count(*) filter(where t0 is null),
+       count(*) filter(where dev is null),count(*) filter(where not uniq),count(*) filter(where in_scope),
+       count(*) filter(where in_scope and t1 is null) FROM g"""))
+    s+='<h3>Linkage in the selected window</h3>'
+    s+=tbl(["Source period","GMLC link result","Rows"],rows(db,"SELECT period,link,count(*) FROM events GROUP BY ALL ORDER BY 1,3 DESC,2"))
+    s+='<p>Each linked row needs a unique call ID in both sources, an in-tolerance timestamp and a usable classification. Independently masked keys can differ. Device comparisons do not determine linkage.</p>'
+    s+=tbl(["Period","Device comparison","Rows","Linked"],rows(db,"SELECT period,device_check,count(*),count(*) FILTER(WHERE link='Linked') FROM events GROUP BY ALL ORDER BY 1,3 DESC,2"))
+    s+='<h3>How closely do linked start times agree?</h3>'
+    s+=tbl(["Period","Links","Within 1 s","Within 5 s","Within 30 s","Median offset (s)","95th pct absolute (s)"],rows(db,"""SELECT period,count(*),count(*) filter(where abs(epoch(ti-t0))<=1),
+        count(*) filter(where abs(epoch(ti-t0))<=5),count(*) filter(where abs(epoch(ti-t0))<=30),
+        median(epoch(ti-t0)),quantile_cont(abs(epoch(ti-t0)),.95) from events where link='Linked' GROUP BY ALL ORDER BY period"""))
+    s+='<p>Start with unique GMLC calls with a usable start, duration and device, exception flag zero, explicit non-test and non-simulation flags and known non-WiFi access. Completion is optional for the broad retry study. Timelines include other in-scope activity. Unlinked calls stay visible and their IMS outcomes remain unknown.</p>'
+    s+=tbl(["Period","Index decision","Rows"],rows(db,"SELECT period,status,count(*) FROM ordered_index GROUP BY ALL ORDER BY 1,3 DESC,2"))
+    s+='<p>Require ten quiet minutes before each index attempt. End equals start plus recorded duration. Exclude overlaps, ambiguous immediate repeats and incomplete ten-minute follow-up. An entirely empty GMLC hour breaks coverage. Partial gaps can remain. A device key can recur across periods. It cannot establish who was calling.</p>'
+    s+='<h3>First positioning result in the full GMLC input</h3>'
+    s+=tbl(["PL_RESULT_CODE format","Rows","Parsed","3002 among parsed"],[(status,n,k,fraction(y,k)) for status,n,k,y in rows(db,"SELECT first_status,count(*),count(first0),count(*) FILTER(WHERE first0=3002) FROM g GROUP BY ALL ORDER BY 2 DESC")])
+    a,b=rows(db,"SELECT count(*) filter(where mentions_3002),count(*) filter(where mentions_3002 and first0 is null) FROM g")[0]
+    s+=f'<p>The full PL_RESULT_CODE field contains a separate 3002 token in {a:,} rows. Of these, {b:,} have an unresolved first result. A token somewhere in a list cannot identify the first result.</p>'
+    s+='<details id="formats"><summary>Input format check and masked examples</summary>'+rows(db,"SELECT page FROM input_diagnostics")[0][0]+'</details>'
+    s+='<h3>Optional fields in the master files</h3><p>Presence means the column exists. Confirm its coding, completeness and units. The MME analysis uses the master independently of IMS matching.</p>'
+    s+=tbl(["Source","Field key","Expected column","Present"],rows(db,"SELECT source,field_key,column_name,if(found,'Yes','No') FROM fields ORDER BY 1,found,2"))
+    s+='''<details><summary>Research context and interpretation</summary>
+       <p>RFC 6076 describes SIP telephony performance metrics. The leg summaries available here cannot substitute for timed signaling transactions. The measured response interval in the MME tab belongs to PSL, separately from any recorded SIP delay.</p>
+       <p>Fluid Approximation of a Call Center Model with Redials and Reconnects (arXiv 1311.6248) distinguishes repeats following abandonment from those following a connected call. Here, groups follow the actual IMS classification. Ring no answer alone does not establish caller abandonment.</p>
+       <p>The analysis uses retrospective records and descriptive thresholds. The later period tests whether an earlier signal recurs in the same extract. There is no multiple-comparison correction. Obtain independent trace or destination records before assigning an operational cause.</p></details>'''
+    return s+'</section>'
+
+def full_report(db,clock,args):
+    use=set(args.studies)
+    pages=[]
+    def add(key,title,html):
+        pages.append((key,title,html.replace(f'<section id="{key}">','<section>',1)))
+    if 'mme' in use: add('mme','MME pools',mme_review(db,args))
+    if 'ims' in use: add('ims','IMS coverage',native_ims(db,clock,args))
+    if 'retries' in use: add('retries','Repeat calls',retry_review(db))
+    if 'sip' in use: add('sip','SIP legs',sip_review(db))
+    if 'routing' in use: add('routing','Routing',route_review(db))
+    if 'retries' in use or 'paths' in use: add('windows','PSAP windows',psap_windows(db))
+    if 'paths' in use: add('paths','Path comparisons',path_screen(db))
+    if 'p2' in use:
+        body=report(db,inspect(db),clock,args).split('<main>',1)[1].split('</main>',1)[0]
+        body=body.replace('id="audit" open','id="p2-audit"').replace('href="#audit"','href="#p2-audit"')
+        add('p2','Phase 2',body)
+    add('audit','Data checks',checks(db,clock,args))
+    pages.insert(0,('overview','Overview',overview(db,use)))
+    nav=''.join(f'<a href="#{key}">{title}</a>' for key,title,_ in pages)
+    articles=''.join(f'<article id="{key}">{content}</article>' for key,_,content in pages)
+    linked,scope=rows(db,"SELECT count(*) filter(where link='Linked'),count(*) FROM events")[0]
+    gaps=rows(db,"SELECT count(*) FROM availability WHERE n=0")[0][0]
+    notice=[]
+    if not clock: notice.append("No IMS timestamp check.")
+    if gaps: notice.append(f'{gaps:,} empty GMLC hours.')
+    if not linked: notice.append("No verified links.")
+    flags='<p class="note">'+' '.join(notice)+' <a href="#audit">Check inputs</a></p>' if notice else ''
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>E911 \xb7 Call outcomes and routing</title>{STYLE}{REPORT_CSS}</head><body><main>
+<header><div class="eyebrow">E911 &nbsp; / &nbsp; Retrospective research</div>
+<h1>Call outcomes and routing</h1>
+<p>{escape(args.start)} to {escape(args.stop)} exclusive \xb7 UTC &nbsp; / &nbsp; Later period starts {escape(args.split)}</p>
+<p>{fraction(linked,scope)} in-scope GMLC rows linked to IMS \xb7 <a style="color:#8de4d5" href="#audit">Review coverage</a></p></header>
+<nav aria-label="Studies">{nav}</nav>{flags}{articles}
+<footer>Local evidence review \xb7 Exploratory comparisons across multiple groups \xb7 Keep site, host and destination details restricted.</footer>
+</main>{REPORT_JS}</body></html>"""
+
+def extension_test():
+    """Deterministic cases. Synthetic identifiers never appear in the output."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    def oracle(t):
+        return t.strftime("%d-%b-%y %I.%M.%S.%f")+"000 "+t.strftime("%p UTC")
+    with tempfile.TemporaryDirectory() as d:
+        folder=Path(d)
+        g,i=[],[]
+        origin=datetime.fromisoformat(INC_FROM)+timedelta(hours=12,minutes=15)
+        def event(device,label,offset=0,duration=60,ps='A',rc=2001,delay=1,
+                  seq='2001',lsr='1',loc='1',access='4G Only',default=0,pool=FOCUS[0]):
+            t=origin+timedelta(seconds=offset)
+            sent=t+timedelta(seconds=.75)
+            response=oracle(sent+timedelta(seconds=delay)) if delay is not None else ''
+            cid="test-call-"+str(len(g))
+            dev='G+Mask_3567201/'+str(device)
+            g.append([cid,oracle(t),duration,1,'3104109999',ps,dev,'Y',0,0,0,access,
+                 'WDLS error 44' if default else 'No Fallback',default,
+                 'MME01',pool,rc,oracle(sent),response,lsr,loc,seq])
+            if label:
+                i.append([cid,label,'IMS!opaque-'+str(device),oracle(t),'!leg.0.P01!','summary!leg.-480.E'+ps+'!','leg.0.S01'])
+        event(1,'Ring No Answer',duration=31,rc="DIAMETER_UNABLE_TO_DELIVER (3002)",delay=35.3,seq='3002|2001',loc='0')
+        event(1,'RNA',offset=151,duration=10,ps='B')
+        event(1,'Answered',offset=175,duration=15)
+        event(2,'Blocked',duration=60,default=1,rc=3002,delay=35,seq='4225|2001')
+        event(3,'Dropped',duration=30,rc=3002,delay=35)
+        event(4,'Redirect_3G',duration=59,rc=3002,delay=35.300001,seq='3002||2001')
+        event(5,'Answered',duration=60,lsr='0',loc='0')
+        event(6,'Answered',duration=60,loc='')
+        event(7,None,duration=75,rc=4225,delay=-1,seq='4225|2001',loc='0')
+        event(8,'Answered',duration=60,access='Wi-Fi',lsr='0')
+        event(9,'Answered',duration=60,access='Unknown',lsr='0')
+        event(10,'Answered',duration=80,rc=3002,delay=None,seq='3002',pool=FOCUS[1])
+        event(11,'Answered',duration=60,pool='EXAMPLE-OTHER')
+        event(12,'Answered',duration=60,loc=0)
+        g.append(g[-1].copy())
+        event(13,'Answered',duration=60,loc=0)
+        g[-1][9]='1'
+        event(14,'Answered',duration=60,loc=0)
+        g[-1][10]='1'
+        for filename,head,body in [
+          (GMLC,[*G_COLUMNS.values(),G_EXTRA['fallback'],G_EXTRA['default_flag'],*MME_FIELDS.values()],g),
+          (IMS,[*I_COLUMNS.values(),'STARTTIMEHUMAN',I_EXTRA['p_leg'],I_EXTRA['e_leg'],I_EXTRA['s_leg']],i)]:
+            with (folder/filename).open('w',newline='',encoding='utf-8') as f:
+                w=csv.writer(f)
+                w.writerow(head)
+                w.writerows(body)
+        args=SimpleNamespace(start=BASE_FROM,split=INC_FROM,stop=FOLLOW_UNTIL,ims_shift=0,studies=STUDIES)
+        with duckdb.connect() as db:
+            clock=stage(db,folder,args.start,args.split,args.stop,'auto',0)
+            assert rows(db,"SELECT COUNT(*) FROM events WHERE device_check='Different' AND link='Linked'")[0][0]>0
+            build_episodes(db)
+            rendered=full_report(db,clock,args)
+            assert 'test-call-' not in rendered and '3567201' not in rendered
+            assert 'class="metric"' in rendered
+            assert rows(db,"SELECT flow,after_flow,third_flow,ps_return,ec_return,ecode,gap_s,rpt120 FROM returns")==[
+                  ('RNA','RNA','Answered',True,True,'-480',120.0,True)]
+            assert rows(db,"SELECT reason,def_route FROM episodes WHERE flow='Blocked'")==[('WDLS 44',1)]
+            assert rows(db,"SELECT count(*) FROM events WHERE cid in ('test-call-9','test-call-10')")==[(0,)]
+            result=rows(db,"""SELECT count(*),count(*) filter(where secs>=60),count(*) filter(where rc=3002),
+                 count(*) filter(where loc=0),count(*) filter(where rc=3002 and loc=0),
+                 count(*) filter(where delay_s between 35 and 35.3),count(delay_s),
+                 count(*) filter(where follow_code='Later 2001'),count(*) filter(where follow_code='Unparsed'),
+                 count(*) filter(where follow_code='First differs'),count(*) filter(where flow='Unknown')
+                 FROM mm WHERE focus and phase='Incident'""")
+            assert result==[(5,3,4,2,1,2,3,2,1,1,1)],result
+            assert rows(db,"SELECT count(*) FROM mm WHERE NOT focus AND secs>=60")==[(1,)]
+    print("PASS - RNA chain, route changes, signed leg codes, duplicate and test exclusions, "
+          "pool eligibility, >30 vs \u226560, PSL timestamps and later 2001 evidence")
+
+def format_tests():
+    with duckdb.connect() as db:
+        register_formats(db)
+        for raw,want in [(None,None),('3002',3002),('2001.0',2001),('DIAMETER (4225)',4225),
+                         ('3002: unable to deliver',3002),('PL_RESULT_CODE=2001',2001),
+                         ('13002',None),('30020',None),('3002|2001',None),('-3002',None),
+                         ('3002.4',None),('2026-12-17',None),('masked',None)]:
+            got=db.execute('select first_result(?)',[raw]).fetchone()[0]
+            assert got==want,(raw,got)
+        for raw,code,host in [('!leg.-480.e_test!', '-480','E_TEST'),
+            ('pre!rx.code.0.P.example.net:5060!','0','P.EXAMPLE.NET'),
+            ('!.+200.S1!', '+200','S1'),('a|503|p2','503','P2'),
+            ('test.404.!','404',None),('test.404.UNKNOWN','404',None),
+            ('a.200.12345678901234!', '200', None), ('a.200.b!a.400.d!',None,None),
+            ('127.0.0.1',None,None),('SIP 480',None,None),('x.480.200.z',None,None)]:
+            got=db.execute("select part.code,usable_host(part.host) from (select leg_record(?) part)",[raw]).fetchone()
+            assert got==(code,host),(raw,got)
+        for v in ('UNKNOWN','-', '**********','00000000000000','N/A','NULL','-1','XxXX'):
+            assert db.execute('select device(?)',[v]).fetchone()[0] is None
+        assert db.execute("select device('mASK_g+1/!_2')").fetchone()[0]=='mASK_g+1/!_2'
+    print('PASS - labeled first results, ambiguous codes, masked device keys and signed leg formats')
+
+
+def window_tests():
+    from datetime import timedelta
+    with duckdb.connect() as db:
+        db.execute("""CREATE MACRO stamp(v) AS try_cast(v as timestamp);
+          CREATE TABLE episodes(period varchar,ps varchar,dev varchar,gid int,t0 timestamp,
+               flow varchar,rpt120 boolean,after_flow varchar,provider varchar,fb int,
+               site varchar,cell varchar,ec varchar);
+          CREATE TABLE g(gid int,pool0 varchar,first0 int,locate0 int,lsr0 int,secs float,
+               sent_raw timestamp,response_raw timestamp)""")
+        assert 'No qualifying overlap' in psap_windows(db)
+        src=[]
+        base=datetime(2026,12,17)
+        for minute,ps,n,h in [(15,'A',8,4),(30,'A',10,6),(15,'B',7,3),(0,'A',13,1)]:
+            for j in range(n):
+                seq=len(src)
+                dev='example-private-'+str(j)
+                after=['Answered','RNA','Unknown','Blocked'][j%4] if j<h else None
+                src.append(('Later',ps,dev,seq,base+timedelta(minutes=minute,seconds=seq),
+                          'RNA' if j<h else 'Answered',j<h,after,'carrier',0,None,None,None))
+        db.executemany('INSERT INTO episodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',src)
+        db.execute("""INSERT INTO g SELECT gid,NULL,NULL,NULL,NULL,35,t0,
+                       t0+INTERVAL '35 seconds' FROM episodes""")
+        page=psap_windows(db)
+        assert '10/18' in page and '1/13' in page and 'example-private' not in page
+        assert 'A, B' in page and '15</td><td>7</td><td>7</td><td>4</td>' in page
+        assert '35.0' in page and '0/0' not in page
+    print('PASS - synchronized PSAP windows, distinct retry keys, adjacent-quarter reference')
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data-dir",type=Path,default=DATA_DIR)
+    p.add_argument("--output-dir",type=Path,default=Path.cwd())
+    p.add_argument("--start",default=START)
+    p.add_argument("--split",default=SPLIT)
+    p.add_argument("--stop",default=STOP)
+    p.add_argument("--ims-time",default=IMS_TIME_COLUMN,help="Verified UTC column name or auto")
+    p.add_argument("--ims-shift",type=int,default=IMS_SHIFT_SECONDS,help="Verified offset to add in seconds")
+    p.add_argument("--studies",nargs="+",choices=STUDIES,default=SELECTED_STUDIES,
+                   help="Select research modules. Default runs all. Overview and checks are always included.")
+    p.add_argument("--preflight",action="store_true",help="Check masked source formats on a small sample without building timelines.")
+    p.add_argument("--self-test",action="store_true")
+    args=p.parse_args()
+    if args.self_test:
+        if not __debug__: raise RuntimeError("Run tests without Python -O.")
+        self_test()
+        extension_test()
+        format_tests()
+        return window_tests()
+    folder=args.data_dir.resolve()
+    for name in (GMLC,IMS):
+        if not (folder/name).is_file(): p.error(f"File missing: {folder/name}. Check --data-dir.")
+    out=args.output_dir.resolve()
+    out.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="repeat_work_",dir=out) as temp:
+        with duckdb.connect(str(Path(temp)/"local.duckdb"),config=dict(threads=THREADS,memory_limit=MEMORY,
+                 temp_directory=str(Path(temp)/"spill"),preserve_insertion_order=False)) as db:
+            if args.preflight:
+                text=preflight(db,folder,args.ims_time)
+            else:
+                print("Reading masters and building device timelines ...",flush=True)
+                clock=stage(db,folder,args.start,args.split,args.stop,args.ims_time,args.ims_shift)
+                print("Balancing cohorts and checking sensitivity ...",flush=True)
+                build_episodes(db)
+                text=full_report(db,clock,args)
+    prefix="e911_input_check_" if args.preflight else "e911_research_v2_"
+    path=out/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S_%f")+".html")
+    # Numeric HTML references survive re-saving an HTML file with a legacy encoding.
+    with path.open("xb") as f: f.write(text.encode("ascii","xmlcharrefreplace"))
+    print(path)
+
+if __name__=="__main__":
+    main()
